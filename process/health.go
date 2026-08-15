@@ -126,6 +126,8 @@ func (h *HealthChecker) performProcessHealthCheck(p *model.ManagedProcess) {
 			slog.Error(fmt.Sprintf("进程标记为不健康: %s, 原因: 健康检查连续失败 %d 次", name, failCount))
 			p.SetHealthy(false)
 			h.StopProcessHealthCheck(name)
+			// 通知自动重启服务即时检查，避免等待轮询周期
+			h.processManager.notifyRestart()
 		}
 	}
 }

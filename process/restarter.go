@@ -21,19 +21,33 @@ type AutoRestarter struct {
 
 	stopOnce sync.Once
 	stopCh   chan struct{}
+	notifyCh chan struct{}
 }
 
 // NewAutoRestarter 创建自动重启服务。
 func NewAutoRestarter(pm *ProcessManager) *AutoRestarter {
-	return &AutoRestarter{
+	a := &AutoRestarter{
 		processManager: pm,
 		restartTasks:   map[string]bool{},
 		depRetryAt:     map[string]time.Time{},
 		stopCh:         make(chan struct{}),
+		notifyCh:       make(chan struct{}, 1),
+	}
+	pm.SetRestartNotify(a.notify)
+	return a
+}
+
+// notify 非阻塞通知立即执行一次重启检查；多个事件合并为一次检查。
+func (a *AutoRestarter) notify() {
+	select {
+	case a.notifyCh <- struct{}{}:
+	default:
 	}
 }
 
-// Start 启动自动重启服务（每 10 秒检查一次）。
+// Start 启动自动重启服务。
+// 崩溃/不健康事件即时触发检查（notifyCh），10 秒 ticker 作为兜底
+// （覆盖依赖重试到期、稳定性计数重置等场景）。
 func (a *AutoRestarter) Start() {
 	slog.Info("启动自动重启服务")
 	go func() {
@@ -44,6 +58,8 @@ func (a *AutoRestarter) Start() {
 			case <-a.stopCh:
 				return
 			case <-ticker.C:
+				a.checkAndRestartProcesses()
+			case <-a.notifyCh:
 				a.checkAndRestartProcesses()
 			}
 		}
@@ -242,4 +258,7 @@ func (a *AutoRestarter) markDone(name string) {
 	a.mu.Lock()
 	delete(a.restartTasks, name)
 	a.mu.Unlock()
+	// 重启任务结束后立即再检查一次：若进程仍处于崩溃/不健康状态，
+	// 可尽快安排下一次重试（仍受重启间隔节流），无需等待轮询周期
+	a.notify()
 }

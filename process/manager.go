@@ -30,6 +30,10 @@ type ProcessManager struct {
 
 	healthChecker *HealthChecker
 	registry      *PidRegistry
+
+	// restartNotify 崩溃/不健康事件通知回调，由自动重启服务注册，
+	// 事件发生时即时触发检查，避免依赖固定周期的轮询。
+	restartNotify func()
 }
 
 // NewProcessManager 创建进程管理器。
@@ -43,6 +47,19 @@ func NewProcessManager() *ProcessManager {
 // SetPidRegistry 设置 PID 注册表（可选，nil 表示不启用）。
 func (m *ProcessManager) SetPidRegistry(registry *PidRegistry) {
 	m.registry = registry
+}
+
+// SetRestartNotify 注册崩溃/不健康事件通知回调。
+// 进程崩溃或健康检查判死时，管理器调用该回调，使自动重启服务无需等待轮询周期。
+func (m *ProcessManager) SetRestartNotify(fn func()) {
+	m.restartNotify = fn
+}
+
+// notifyRestart 触发重启检查通知（未注册回调时忽略）。
+func (m *ProcessManager) notifyRestart() {
+	if m.restartNotify != nil {
+		m.restartNotify()
+	}
 }
 
 // Initialize 初始化进程管理器。
@@ -165,8 +182,13 @@ func (m *ProcessManager) RestartProcess(name string) bool {
 func (m *ProcessManager) startProcess(p *model.ManagedProcess) bool {
 	lock := m.getProcessLock(p.Config().Name)
 	lock.Lock()
-	defer lock.Unlock()
-	return m.doStartProcess(p)
+	ok := m.doStartProcess(p)
+	lock.Unlock()
+	// 启动后立即崩溃：通知自动重启服务尽快安排重试（仍受重启间隔节流）
+	if !ok && p.GetStatus() == model.Crashed {
+		m.notifyRestart()
+	}
+	return ok
 }
 
 // doStartProcess 启动进程的内部实现（调用者需已持有锁）。
@@ -358,7 +380,16 @@ func (m *ProcessManager) monitorProcessExit(p *model.ManagedProcess, cmd *exec.C
 
 		lock := m.getProcessLock(name)
 		lock.Lock()
-		defer lock.Unlock()
+		crashed := false
+		defer func() {
+			lock.Unlock()
+			// 崩溃事件即时通知自动重启服务，避免等待轮询周期。
+			// 同时检查最终状态：启动侧处理“启动后立即退出”时本协程可能晚于
+			// 通知执行，此处确保锁释放后仍能补发一次通知，防止检查被锁跳过。
+			if crashed || p.GetStatus() == model.Crashed {
+				m.notifyRestart()
+			}
+		}()
 
 		// 无论走哪条退出路径，都关闭本次启动打开的输出文件句柄
 		p.CloseOutputClosers()
@@ -387,6 +418,7 @@ func (m *ProcessManager) monitorProcessExit(p *model.ManagedProcess, cmd *exec.C
 		} else {
 			slog.Error(fmt.Sprintf("进程异常退出: %s, pid:%d, 退出码: %d, 当前状态: %s", name, cmd.Process.Pid, exitCode, p.GetStatus()))
 			p.SetStatus(model.Crashed)
+			crashed = true
 		}
 		p.SetCmd(nil)
 	}()
