@@ -15,6 +15,7 @@
 - 结构化日志记录（按大小滚动）
 - PID 注册表：记录本控制器启动的进程，清理时精确定位，避免误杀无关进程
 - 单实例运行（文件锁）
+- 一键运维命令（`start`/`stop`/`status`/`restart`）+ 状态文件 + 控制文件，便于脚本化与多产品部署
 
 ## 技术栈
 
@@ -48,22 +49,38 @@ go build -o example/test_port_service.exe ./example/test_port_service
 ### 运行
 
 ```bash
-# Windows
-procctl.exe processes.yml
+# 推荐：后台启动控制器（自动拉起所有进程并等待就绪）
+./procctl start [processes.yml]
 
-# Linux/macOS
+# 查看状态（控制器 + 各进程）
+./procctl status
+
+# 优雅停止；控制器未在运行时自动清理残留进程（幂等：执行完保证无受管进程）
+./procctl stop [--force]
+
+# 重启控制器
+./procctl restart
+
+# 前台交互模式（人工值守调试）
 ./procctl processes.yml
 
-# 仅执行清理操作，不启动进程控制器
-./procctl processes.yml --cleanup
-
-# 以守护进程模式运行（无交互式命令行）
+# 前台守护进程模式：start 命令的内部机制；
+# 用 systemd / Windows 服务包装器托管控制器时也用它（前台运行、外部守护）
 ./procctl processes.yml --daemon
 
 # 查看帮助 / 版本号
 ./procctl --help
 ./procctl --version
 ```
+
+运维命令说明：
+
+| 命令 | 行为 |
+| --- | --- |
+| `start` | 以脱离终端的后台进程拉起控制器（Windows：DETACHED；Linux：setsid），轮询状态文件直至进程启动完成（最长 60 秒）后返回 |
+| `stop` | 控制器在运行：写入 `shutdown` 控制命令并等待优雅退出（最长 120 秒）；控制器未运行：直接按 PID 注册表清理残留进程。执行完保证“无受管进程在跑”；`--force` 超时后强杀控制器并兜底清理 |
+| `status` | 读取 `data/status.json` 输出控制器与各进程状态；超过 30 秒未更新视为过期 |
+| `restart` | 先 `stop` 再 `start` |
 
 ### 交互式命令
 
@@ -78,7 +95,6 @@ procctl.exe processes.yml
 | `stop <name>` | 停止进程（对已崩溃进程会清除崩溃状态） |
 | `restart <name>` | 重启进程（重置重启计数） |
 | `stop-all` | 停止所有运行中的进程 |
-| `cleanup` | 清理遗留进程（不会清理当前正在管理的进程） |
 | `exit` / `quit` | 退出程序（自动停止所有进程） |
 
 ### 环境变量
@@ -148,8 +164,10 @@ processes:
 
 默认为 `data/`（可用环境变量 `dataDir` 修改），包含：
 
-- `.procctl.lock`：单实例文件锁，主程序与 `--cleanup` 共用，防止并发运行或运行中外部清理；
-- `pids.json`：PID 注册表，记录本控制器启动的进程（名称、PID、启动时间），正常停止/退出时移除，供清理时精确定位。
+- `.procctl.lock`：单实例文件锁，控制器与 `stop` 的清理路径共用，防止控制器运行期间并发清理；
+- `pids.json`：PID 注册表，记录本控制器启动的进程（名称、PID、启动时间），正常停止/退出时移除，供清理时精确定位；
+- `status.json`：控制器状态快照（控制器 PID、阶段 STARTING/RUNNING/STOPPING/STOPPED、各进程状态），守护进程每 5 秒刷新一次，供 `status` 命令与外部监控读取；
+- `control`：控制命令文件（守护进程每秒检测），支持 `shutdown` / `stop-all` / `start <name>` / `stop <name>` / `restart <name>` / `status`，由 `stop` 等运维命令写入。
 
 ### 日志
 
@@ -194,13 +212,13 @@ processes:
 ### 遗留进程清理
 
 - 控制器启动的每个进程都会登记在 `data/pids.json`（含 PID 与启动时间），停止/退出时移除。
-- 清理（`--cleanup` 或交互命令 `cleanup`）按以下来源识别遗留进程：
+- 清理在两种时机自动执行：**控制器每次启动时**（清理上次未正常关闭的进程）、**执行 `stop` 且控制器未运行时**（清理残留）。识别来源：
   1. **PID 注册表**（精确匹配，附带进程创建时间校验，防止 PID 复用误杀）；
   2. **`findProcessCommandLineKeywords`** 命令行关键字（用户显式配置）；
   3. **`healthCheckPort`** 端口匹配：**默认关闭**，仅监听端口的未知进程只记录警告不会被杀；对需要按端口清理的进程（例如进程可能不是由本控制器启动的），可显式设置 `cleanupByPort: true` 恢复按端口清理。
 - 非本控制器启动的进程：注册表中没有记录，需通过 `findProcessCommandLineKeywords` 或 `cleanupByPort: true` 才能被清理；两者都未配置时无法识别，清理会跳过。
 - 端口/关键字来源的进程只终止单个进程本身，不连带其子进程；仅注册表来源按整棵进程树终止。
-- `--cleanup` 与主程序共用文件锁：控制器运行期间无法从外部执行清理，防止误杀正在管理的进程。
+- 清理与控制器共用文件锁：控制器运行期间拒绝并发清理，防止误杀正在管理的进程。
 - Windows 下被管子进程以 `DETACHED_PROCESS` 方式启动（脱离控制器控制台），用户按 Ctrl+C 不会把信号直接广播给子进程；Unix 下子进程运行于独立进程组，行为一致。
 
 ### 间接启动（cmd /c、sh -c、脚本）
@@ -219,7 +237,10 @@ processes:
 
 ```
 procctl/
-├── main.go                 # 入口：参数解析、文件锁、信号处理、启动流程
+├── main.go                 # 入口：参数解析、运维操作分发、文件锁、信号处理
+├── control.go              # 状态文件/控制文件/运维操作（start/stop/status/restart）
+├── detach_windows.go       # Windows 脱离控制台启动守护进程
+├── detach_unix.go          # Unix setsid 启动守护进程
 ├── config/
 │   ├── config.go           # 配置模型（ControllerConfig / ProcessConfig）
 │   ├── loader.go           # YAML 加载 + 节点级占位符解析 + 后处理
@@ -243,8 +264,51 @@ procctl/
 ├── example/
 │   ├── console_service/    # 控制台服务示例
 │   └── test_port_service/  # 端口服务示例
+├── scripts/                # 产品一键启停脚本模板（bat + sh）
 └── processes.yml           # 示例配置
 ```
+
+## 作为产品部署（一台机器多个产品）
+
+控制器的工作目录、数据目录、日志目录都相对于**当前目录**，天然支持一台机器上多个产品各自独立运行：每个产品一个目录、一份配置、一个控制器实例，互不干扰（文件锁按目录隔离）。
+
+### 产品目录约定
+
+```
+D:/products/
+├── productA/                     # 产品 A 根目录
+│   ├── procctl.exe               # 控制器（随产品分发，也可用 PATH 中的全局 procctl）
+│   ├── processes.yml             # 产品 A 的进程配置
+│   ├── start.bat / start.sh      # 一键启动（scripts/ 目录提供模板）
+│   ├── stop.bat  / stop.sh       # 一键停止
+│   ├── status.bat / status.sh    # 状态查询
+│   ├── restart.bat / restart.sh  # 重启
+│   ├── apps/                     # 被管理的业务程序
+│   ├── data/                     # 锁、PID 注册表、状态文件（自动生成）
+│   └── logs/                     # 控制器日志（自动生成）
+└── productB/
+    └── ...                       # 同上，完全独立
+```
+
+脚本模板见本仓库 `scripts/` 目录（Windows `.bat` 与 Linux `.sh`），复制到产品根目录即可。脚本会自动定位同目录的 `procctl`，找不到时回退到 PATH。
+
+### 产品启停流程
+
+**启动**（`start.bat` / `./start.sh`）：
+
+1. 检查控制器是否已在运行（状态文件新鲜且 PID 存活），是则直接显示状态；
+2. 以脱离终端的方式拉起守护进程；
+3. 守护进程：获取实例锁 → 清理上次残留进程 → 按依赖/优先级启动各进程 → 每 5 秒刷新状态文件；
+4. 启动命令轮询状态文件，待阶段变为 RUNNING（进程启动完成）后打印各进程 PID 并返回；超时/配置错误时给出明确提示。
+
+**停止**（`stop.bat` / `./stop.sh`）：
+
+1. 读取状态文件：控制器未运行则直接执行遗留进程清理并返回（幂等终态）；
+2. 控制器在运行时写入 `shutdown` 控制命令；
+3. 守护进程：停止自动重启服务（等待执行中的重启任务结束）→ 按优先级逆序停止各进程（优雅关闭命令 → 等待 → 进程树终止）→ 写最终状态（STOPPED）→ 退出并释放锁；
+4. 停止命令等待控制器退出后返回；超时可用 `--force` 强杀并兜底清理。
+
+> 注意：不要直接杀控制器进程来完成“停止”，那样被管进程会成为孤儿（虽然下次启动或再次执行 `stop` 时可依据 PID 注册表清理）。标准做法是使用 `stop`。
 
 ## 与 Java 版的差异
 

@@ -15,13 +15,12 @@ import (
 
 // Shell 交互式命令行。
 type Shell struct {
-	pm      *process.ProcessManager
-	cleaner *process.ProcessCleaner
+	pm *process.ProcessManager
 }
 
 // NewShell 创建交互式命令行。
-func NewShell(pm *process.ProcessManager, cleaner *process.ProcessCleaner) *Shell {
-	return &Shell{pm: pm, cleaner: cleaner}
+func NewShell(pm *process.ProcessManager) *Shell {
+	return &Shell{pm: pm}
 }
 
 // Run 启动交互式命令循环。
@@ -87,8 +86,6 @@ func (s *Shell) processCommand(line string) {
 	case "stop-all":
 		s.pm.StopAll()
 		fmt.Println("已停止所有运行中的进程")
-	case "cleanup":
-		s.cleanup()
 	default:
 		fmt.Println("未知命令: " + cmd + "，输入 'help' 查看可用命令")
 	}
@@ -103,14 +100,15 @@ func (s *Shell) showHelp() {
 	fmt.Println("  stop <processName>    - 停止指定进程")
 	fmt.Println("  restart <processName> - 重启指定进程")
 	fmt.Println("  stop-all              - 停止所有运行中的进程")
-	fmt.Println("  cleanup               - 清理上次未正常关闭的进程")
 	fmt.Println("  exit/quit             - 退出程序")
 	fmt.Println("\n程序启动参数:")
-	fmt.Println("  procctl [config.yml] [options]")
-	fmt.Println("  --cleanup 或 -c         - 仅执行清理操作，不启动进程控制器")
-	fmt.Println("  --daemon 或 -d          - 以守护进程模式运行（无交互式命令行）")
-	fmt.Println("  --help 或 -h            - 显示帮助信息")
-	fmt.Println("  --version 或 -v         - 显示版本号")
+	fmt.Println("  procctl start [config.yml]           - 后台启动控制器并等待就绪（推荐）")
+	fmt.Println("  procctl stop [config.yml] [--force]  - 优雅停止控制器及所有受管进程")
+	fmt.Println("  procctl restart [config.yml]         - 重启控制器")
+	fmt.Println("  procctl status                       - 查看控制器与进程状态")
+	fmt.Println("  procctl [config.yml] --daemon 或 -d  - 前台守护进程模式运行（调试用）")
+	fmt.Println("  procctl --help 或 -h                 - 显示帮助信息")
+	fmt.Println("  procctl --version 或 -v              - 显示版本号")
 	fmt.Println("\n环境变量:")
 	fmt.Println("  dataDir=<dir>           - 指定数据目录，用于锁文件与 PID 注册表（默认：data）")
 	fmt.Println("  loggingDir=<dir>        - 指定日志文件目录（默认：logs）")
@@ -179,11 +177,6 @@ func (s *Shell) sortedProcesses() []*model.ManagedProcess {
 		return list[i].Config().Name < list[j].Config().Name
 	})
 	return list
-}
-
-func (s *Shell) cleanup() {
-	s.cleaner.CleanupOrphanedProcesses(s.pm)
-	fmt.Println("进程清理操作完成")
 }
 
 func yesNo(b bool) string {

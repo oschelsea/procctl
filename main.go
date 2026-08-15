@@ -8,6 +8,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -20,41 +21,65 @@ import (
 )
 
 const (
-	version             = "1.1.0"
+	version             = "1.2.0"
 	lockFileName        = ".procctl.lock"
 	pidRegistryFileName = "pids.json"
 )
 
+// options 解析后的命令行选项。
+type options struct {
+	configFile string
+	operation  string // "" / start / stop / status / restart
+	daemonMode bool
+	force      bool
+	help       bool
+	version    bool
+}
+
+// parseArgs 解析命令行参数。
+// 兼容两种风格：procctl [config.yml] [--daemon]、procctl start|stop|status|restart [config.yml]。
+func parseArgs(args []string) (*options, error) {
+	opts := &options{configFile: "processes.yml"}
+	for _, arg := range args {
+		switch arg {
+		case "--daemon", "-d":
+			opts.daemonMode = true
+		case "--force":
+			opts.force = true
+		case "--help", "-h":
+			opts.help = true
+		case "--version", "-v":
+			opts.version = true
+		case "start", "stop", "status", "restart":
+			opts.operation = arg
+		default:
+			if strings.HasPrefix(arg, "-") {
+				return nil, fmt.Errorf("未知参数: %s", arg)
+			}
+			opts.configFile = arg
+		}
+	}
+	return opts, nil
+}
+
 func main() {
 	setupLogging()
 
-	configFile := "processes.yml"
-	cleanupOnly := false
-	daemonMode := false
-
-	for _, arg := range os.Args[1:] {
-		switch arg {
-		case "--cleanup", "-c":
-			cleanupOnly = true
-		case "--daemon", "-d":
-			daemonMode = true
-		case "--help", "-h":
-			printUsage()
-			return
-		case "--version", "-v":
-			fmt.Println("procctl " + version)
-			return
-		default:
-			if strings.HasPrefix(arg, "-") {
-				fmt.Fprintf(os.Stderr, "错误：未知参数: %s\n\n", arg)
-				printUsage()
-				os.Exit(2)
-			}
-			configFile = arg
-		}
+	opts, err := parseArgs(os.Args[1:])
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "错误：%v\n\n", err)
+		printUsage()
+		os.Exit(2)
+	}
+	if opts.help {
+		printUsage()
+		return
+	}
+	if opts.version {
+		fmt.Println("procctl " + version)
+		return
 	}
 
-	// 确保数据目录存在（锁文件与 PID 注册表均存放于此）
 	dir := dataDir()
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		slog.Error("无法创建数据目录", "dir", dir, "err", err)
@@ -62,6 +87,40 @@ func main() {
 		os.Exit(1)
 	}
 
+	// 运维操作（start/stop/status/restart）不需要持有实例锁，各自处理并发判断
+	switch opts.operation {
+	case "start":
+		os.Exit(runStartOperation(opts.configFile, dir))
+	case "stop":
+		os.Exit(runStopOperation(opts.configFile, dir, opts.force))
+	case "status":
+		os.Exit(runStatusOperation(dir))
+	case "restart":
+		os.Exit(runRestartOperation(opts.configFile, dir, opts.force))
+	default:
+		runController(opts.configFile, opts.daemonMode, dir)
+	}
+}
+
+// printUsage 输出命令行用法说明。
+func printUsage() {
+	fmt.Println("procctl " + version + " —— 通用的进程启停管理工具")
+	fmt.Println()
+	fmt.Println("用法:")
+	fmt.Println("  procctl [config.yml]                前台交互模式运行控制器")
+	fmt.Println("  procctl [config.yml] --daemon       前台守护进程模式运行（调试用）")
+	fmt.Println("  procctl start [config.yml]          后台启动控制器并等待就绪（推荐）")
+	fmt.Println("  procctl stop [config.yml] [--force] 优雅停止控制器及所有受管进程")
+	fmt.Println("  procctl restart [config.yml]        重启控制器")
+	fmt.Println("  procctl status                      查看控制器与进程状态")
+	fmt.Println("  procctl --help | --version          帮助 / 版本号")
+	fmt.Println()
+	fmt.Println("配置文件默认为当前目录下的 processes.yml；数据目录默认为 data/。")
+	fmt.Println("交互模式下输入 'help' 查看可用命令。")
+}
+
+// runController 以交互模式或前台守护模式运行控制器（持有实例锁）。
+func runController(configFile string, daemonMode bool, dir string) {
 	// 文件锁由主程序与 --cleanup 共用：清理操作会终止本控制器启动的进程，
 	// 若控制器正在运行则拒绝执行，防止从外部误杀正在管理的进程。
 	lock := flock.New(filepath.Join(dir, lockFileName))
@@ -79,32 +138,10 @@ func main() {
 	defer func() { _ = lock.Unlock() }()
 
 	registry := process.NewPidRegistry(filepath.Join(dir, pidRegistryFileName))
-
-	if cleanupOnly {
-		cleanupOnlyMode(configFile, registry)
-		return
-	}
-
-	start(configFile, daemonMode, registry)
+	start(configFile, daemonMode, registry, dir)
 }
 
-// printUsage 输出命令行用法说明。
-func printUsage() {
-	fmt.Println("procctl " + version + " —— 通用的进程启停管理工具")
-	fmt.Println()
-	fmt.Println("用法: procctl [config.yml] [选项]")
-	fmt.Println()
-	fmt.Println("选项:")
-	fmt.Println("  -c, --cleanup    仅执行遗留进程清理，不启动进程控制器")
-	fmt.Println("  -d, --daemon     以守护进程模式运行（无交互式命令行）")
-	fmt.Println("  -h, --help       显示帮助信息")
-	fmt.Println("  -v, --version    显示版本号")
-	fmt.Println()
-	fmt.Println("配置文件默认为当前目录下的 processes.yml。")
-	fmt.Println("交互命令请在启动后输入 'help' 查看。")
-}
-
-func start(configFile string, daemonMode bool, registry *process.PidRegistry) {
+func start(configFile string, daemonMode bool, registry *process.PidRegistry, dir string) {
 	slog.Debug(fmt.Sprintf("启动进程控制器，配置文件: %s, 守护进程模式: %v", configFile, daemonMode))
 
 	cfg, err := loadConfig(configFile)
@@ -118,10 +155,28 @@ func start(configFile string, daemonMode bool, registry *process.PidRegistry) {
 	pm.SetPidRegistry(registry)
 	pm.Initialize(cfg.Processes)
 
+	// 状态文件：启动后立即写入一次，供 start 操作尽快感知控制器已运行
+	sw := newStatusWriter(pm, filepath.Join(dir, statusFileName), configFile)
+	sw.Start()
+
 	cleaner := process.NewProcessCleaner(registry)
 	cleaner.CleanupOrphanedProcesses(pm)
 
 	autoRestarter := process.NewAutoRestarter(pm)
+
+	// 统一的优雅关闭流程（信号与控制命令共用，保证只执行一次）
+	var shutdownOnce sync.Once
+	doShutdown := func() {
+		shutdownOnce.Do(func() {
+			sw.SetState("STOPPING")
+			autoRestarter.Stop()
+			pm.Stop()
+			sw.WriteFinal()
+			closeLogWriter()
+		})
+	}
+
+	shutdownCh := make(chan string, 2)
 
 	// 信号处理：第一个信号触发优雅退出；再次收到信号则强制退出
 	sigCh := make(chan os.Signal, 2)
@@ -134,57 +189,35 @@ func start(configFile string, daemonMode bool, registry *process.PidRegistry) {
 			slog.Warn(fmt.Sprintf("再次收到信号 %s，强制退出", sig2))
 			os.Exit(1)
 		}()
-		autoRestarter.Stop()
-		pm.Stop()
-		closeLogWriter()
+		if daemonMode {
+			shutdownCh <- "信号"
+			return
+		}
+		doShutdown()
 		os.Exit(0)
 	}()
 
 	pm.StartAll()
+	sw.SetState("RUNNING")
 	autoRestarter.Start()
 	go reportStatusLoop(pm)
 
 	if daemonMode {
-		daemonModeLoop()
+		go controlLoop(filepath.Join(dir, controlFileName), pm, autoRestarter, sw, shutdownCh)
+		slog.Info("进程控制器已在守护进程模式下启动")
+		reason := <-shutdownCh
+		slog.Info(fmt.Sprintf("开始优雅关闭（触发: %s）", reason))
+		doShutdown()
 		return
 	}
 
-	shell := cli.NewShell(pm, cleaner)
+	shell := cli.NewShell(pm)
 	shell.Run()
-
-	autoRestarter.Stop()
-	pm.Stop()
-	closeLogWriter()
-}
-
-func cleanupOnlyMode(configFile string, registry *process.PidRegistry) {
-	slog.Info("仅执行进程清理操作，配置文件: " + configFile)
-
-	cfg, err := loadConfig(configFile)
-	if err != nil {
-		slog.Error("执行进程清理操作时发生错误", "err", err)
-		fmt.Fprintf(os.Stderr, "错误：执行进程清理操作时发生错误: %v\n", err)
-		os.Exit(1)
-	}
-
-	pm := process.NewProcessManager()
-	pm.SetPidRegistry(registry)
-	pm.Initialize(cfg.Processes)
-
-	cleaner := process.NewProcessCleaner(registry)
-	cleaner.CleanupOrphanedProcesses(pm)
-
-	slog.Info("进程清理操作完成，程序退出")
-	closeLogWriter()
+	doShutdown()
 }
 
 func loadConfig(configFile string) (*config.ControllerConfig, error) {
 	return config.NewConfigLoader().LoadFromFile(configFile)
-}
-
-func daemonModeLoop() {
-	slog.Info("进程控制器已在守护进程模式下启动")
-	select {} // 阻塞主线程
 }
 
 // reportStatusLoop 启动 60 秒后输出首次状态报告，之后每 10 分钟输出一次。
@@ -219,7 +252,7 @@ func reportStatus(pm *process.ProcessManager) {
 		total, running, strings.Join(runningNames, ", "), crashed, strings.Join(crashedNames, ", ")))
 }
 
-// dataDir 返回数据目录（用于锁文件与 PID 注册表）。
+// dataDir 返回数据目录（用于锁文件、PID 注册表、状态文件与控制文件）。
 func dataDir() string {
 	if v := os.Getenv("dataDir"); v != "" {
 		return v
