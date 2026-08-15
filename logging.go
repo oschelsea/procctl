@@ -1,0 +1,123 @@
+package main
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"sync"
+)
+
+// sizeRollingWriter 按文件大小滚动的日志写入器。
+// 行为与 Java 版 logback FixedWindowRollingPolicy 一致：
+// 当前文件达到 maxSize 后，将 .1 ~ .maxFiles 依次后移，当前文件变为 .1，并新建当前文件。
+type sizeRollingWriter struct {
+	dir      string
+	baseName string
+	maxSize  int64
+	maxFiles int
+
+	mu     sync.Mutex
+	file   *os.File
+	size   int64
+	warned bool
+}
+
+// newSizeRollingWriter 创建滚动日志写入器。
+func newSizeRollingWriter(dir, baseName string, maxSize int64, maxFiles int) *sizeRollingWriter {
+	return &sizeRollingWriter{dir: dir, baseName: baseName, maxSize: maxSize, maxFiles: maxFiles}
+}
+
+// Write 实现 io.Writer。写入失败时降级为丢弃日志，并仅在首次失败时向 stderr 提示，
+// 避免日志文件异常导致整个控制器无法运行。
+func (w *sizeRollingWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if w.file == nil {
+		if err := w.open(); err != nil {
+			w.warnOnce("无法打开日志文件", err)
+			return len(p), nil
+		}
+	}
+	if w.size+int64(len(p)) > w.maxSize {
+		if err := w.rollover(); err != nil {
+			w.warnOnce("日志文件滚动失败", err)
+			return len(p), nil
+		}
+	}
+	n, err := w.file.Write(p)
+	w.size += int64(n)
+	return n, err
+}
+
+func (w *sizeRollingWriter) open() error {
+	if err := os.MkdirAll(w.dir, 0755); err != nil {
+		return err
+	}
+	path := filepath.Join(w.dir, w.baseName+".log")
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+	if err != nil {
+		return err
+	}
+	st, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return err
+	}
+	w.file = f
+	w.size = st.Size()
+	return nil
+}
+
+func (w *sizeRollingWriter) rollover() error {
+	if err := w.file.Close(); err != nil {
+		return err
+	}
+	w.file = nil
+
+	// 删除最旧的归档文件
+	oldest := filepath.Join(w.dir, fmt.Sprintf("%s.%d.log", w.baseName, w.maxFiles))
+	if _, err := os.Stat(oldest); err == nil {
+		if err := os.Remove(oldest); err != nil {
+			return err
+		}
+	}
+
+	// 依次后移归档文件：.maxFiles-1 -> .maxFiles, ..., .1 -> .2
+	for i := w.maxFiles - 1; i >= 1; i-- {
+		src := filepath.Join(w.dir, fmt.Sprintf("%s.%d.log", w.baseName, i))
+		dst := filepath.Join(w.dir, fmt.Sprintf("%s.%d.log", w.baseName, i+1))
+		if _, err := os.Stat(src); err == nil {
+			if err := os.Rename(src, dst); err != nil {
+				return err
+			}
+		}
+	}
+
+	// 当前文件变为 .1
+	active := filepath.Join(w.dir, w.baseName+".log")
+	if err := os.Rename(active, filepath.Join(w.dir, w.baseName+".1.log")); err != nil {
+		return err
+	}
+	return w.open()
+}
+
+func (w *sizeRollingWriter) warnOnce(action string, err error) {
+	if w.warned {
+		return
+	}
+	w.warned = true
+	fmt.Fprintf(os.Stderr, "警告：%s: %v\n", action, err)
+}
+
+// Close 关闭当前日志文件。
+func (w *sizeRollingWriter) Close() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.file != nil {
+		err := w.file.Close()
+		w.file = nil
+		return err
+	}
+	return nil
+}
