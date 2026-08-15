@@ -10,8 +10,8 @@ import (
 	"github.com/shirou/gopsutil/v3/net"
 	"github.com/shirou/gopsutil/v3/process"
 
-	"process-controller-go/config"
-	"process-controller-go/model"
+	"procctl/config"
+	"procctl/model"
 )
 
 // ProcessCleaner 进程清理服务，用于清理上次未正常关闭的进程。

@@ -1,4 +1,4 @@
-module process-controller-go
+module procctl
 
 go 1.25
 

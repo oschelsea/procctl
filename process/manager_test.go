@@ -5,8 +5,8 @@ import (
 	"testing"
 	"time"
 
-	"process-controller-go/config"
-	"process-controller-go/model"
+	"procctl/config"
+	"procctl/model"
 )
 
 // longRunningCommand 返回一个跨平台的长时间运行命令。

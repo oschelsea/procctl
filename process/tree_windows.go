@@ -13,7 +13,7 @@ import (
 
 	"github.com/shirou/gopsutil/v3/process"
 
-	"process-controller-go/model"
+	"procctl/model"
 )
 
 // setupSysProcAttr 在 Windows 上无需特殊设置。

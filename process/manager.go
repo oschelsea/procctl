@@ -14,8 +14,8 @@ import (
 	"sync"
 	"time"
 
-	"process-controller-go/config"
-	"process-controller-go/model"
+	"procctl/config"
+	"procctl/model"
 )
 
 var isWindows = runtime.GOOS == "windows"

@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"process-controller-go/model"
+	"procctl/model"
 )
 
 // HealthChecker 进程健康检查器。
@@ -172,7 +172,7 @@ func (h *HealthChecker) checkHttpHealth(port int, path string, timeout time.Dura
 
 	request := "GET " + urlPath + " HTTP/1.0\r\n" +
 		"Host: localhost\r\n" +
-		"User-Agent: process-controller-go\r\n" +
+		"User-Agent: procctl\r\n" +
 		"Connection: close\r\n\r\n"
 	if _, err := conn.Write([]byte(request)); err != nil {
 		return false

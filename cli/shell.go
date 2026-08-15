@@ -8,8 +8,8 @@ import (
 	"os"
 	"strings"
 
-	"process-controller-go/model"
-	"process-controller-go/process"
+	"procctl/model"
+	"procctl/process"
 )
 
 // Shell 交互式命令行。
@@ -101,7 +101,7 @@ func (s *Shell) showHelp() {
 	fmt.Println("  cleanup              - 清理上次未正常关闭的进程")
 	fmt.Println("  exit/quit            - 退出程序")
 	fmt.Println("\n程序启动参数:")
-	fmt.Println("  process-controller-go [config.yml] [options]")
+	fmt.Println("  procctl [config.yml] [options]")
 	fmt.Println("  --cleanup 或 -c         - 仅执行清理操作，不启动进程控制器")
 	fmt.Println("  --daemon 或 -d          - 以守护进程模式运行（无交互式命令行）")
 	fmt.Println("\n环境变量:")

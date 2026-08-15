@@ -9,7 +9,7 @@ import (
 	"syscall"
 	"time"
 
-	"process-controller-go/model"
+	"procctl/model"
 )
 
 // setupSysProcAttr 将子进程设置为新进程组的组长，

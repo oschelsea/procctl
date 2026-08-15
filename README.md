@@ -37,7 +37,7 @@
 go mod tidy
 
 # 编译主程序
-go build -o process-controller-go .
+go build -o procctl .
 
 # 编译示例服务（可选，用于测试）
 go build -o example/console_service.exe   ./example/console_service
@@ -50,16 +50,16 @@ go build -o example/test_port_service.exe ./example/test_port_service
 
 ```bash
 # Windows
-process-controller-go.exe processes.yml
+procctl.exe processes.yml
 
 # Linux/macOS
-./process-controller-go processes.yml
+./procctl processes.yml
 
 # 仅执行清理操作，不启动进程控制器
-./process-controller-go processes.yml --cleanup
+./procctl processes.yml --cleanup
 
 # 以守护进程模式运行（无交互式命令行）
-./process-controller-go processes.yml --daemon
+./procctl processes.yml --daemon
 ```
 
 ### 环境变量
@@ -121,7 +121,7 @@ processes:
 ## 项目结构
 
 ```
-process-controller-go/
+procctl/
 ├── main.go                 # 入口：参数解析、文件锁、启动流程
 ├── config/
 │   ├── config.go           # 配置模型（ControllerConfig / ProcessConfig）

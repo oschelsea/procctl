@@ -6,7 +6,7 @@ import (
 	"sync"
 	"time"
 
-	"process-controller-go/model"
+	"procctl/model"
 )
 
 // AutoRestarter 自动重启服务。

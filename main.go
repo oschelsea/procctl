@@ -13,13 +13,13 @@ import (
 
 	"github.com/gofrs/flock"
 
-	"process-controller-go/cli"
-	"process-controller-go/config"
-	"process-controller-go/model"
-	"process-controller-go/process"
+	"procctl/cli"
+	"procctl/config"
+	"procctl/model"
+	"procctl/process"
 )
 
-const lockFileName = ".process-controller.lock"
+const lockFileName = ".procctl.lock"
 
 func main() {
 	setupLogging()
@@ -184,7 +184,7 @@ func dataDir() string {
 	return "data"
 }
 
-// setupLogging 配置日志输出：同时输出到控制台和文件（默认 logs/process-controller.log）。
+// setupLogging 配置日志输出：同时输出到控制台和文件（默认 logs/procctl.log）。
 func setupLogging() {
 	level := slog.LevelInfo
 	switch strings.ToLower(os.Getenv("LOG_LEVEL")) {
@@ -203,7 +203,7 @@ func setupLogging() {
 		logDir = "logs"
 	}
 	fileHandler := slog.NewTextHandler(
-		newSizeRollingWriter(logDir, "process-controller", 32*1024*1024, 20),
+		newSizeRollingWriter(logDir, "procctl", 32*1024*1024, 20),
 		opts,
 	)
 

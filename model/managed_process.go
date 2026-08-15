@@ -7,7 +7,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"process-controller-go/config"
+	"procctl/config"
 )
 
 // ManagedProcess 被管理的进程信息。
