@@ -140,12 +140,15 @@ func (h *HealthChecker) isProcessHealthy(p *model.ManagedProcess) bool {
 	if strings.TrimSpace(cfg.HealthCheckPath) != "" {
 		return h.checkHttpHealth(port, cfg.HealthCheckPath, time.Duration(cfg.GetHealthCheckTimeout())*time.Millisecond)
 	}
-	return h.checkPortAvailability(port)
+	return h.checkPortAvailability(port, time.Duration(cfg.GetHealthCheckTimeout())*time.Millisecond)
 }
 
-// checkPortAvailability 检查端口是否可连接（3 秒超时）。
-func (h *HealthChecker) checkPortAvailability(port int) bool {
-	conn, err := net.DialTimeout("tcp", fmt.Sprintf("localhost:%d", port), 3*time.Second)
+// checkPortAvailability 检查端口是否可连接（使用配置的健康检查超时时间）。
+func (h *HealthChecker) checkPortAvailability(port int, timeout time.Duration) bool {
+	if timeout <= 0 {
+		timeout = 3 * time.Second
+	}
+	conn, err := net.DialTimeout("tcp", fmt.Sprintf("localhost:%d", port), timeout)
 	if err != nil {
 		return false
 	}
@@ -153,8 +156,7 @@ func (h *HealthChecker) checkPortAvailability(port int) bool {
 	return true
 }
 
-//
-// 使用手写的 HTTP/1.0 GET 请求替代 net/http，避免引入 crypto/tls 等
+// checkHttpHealth 使用手写的 HTTP/1.0 GET 请求替代 net/http，避免引入 crypto/tls 等
 // 重量级依赖，显著减小二进制体积。健康检查仅针对 localhost 的简单
 // GET 请求，无需 HTTP 客户端的高级特性。
 func (h *HealthChecker) checkHttpHealth(port int, path string, timeout time.Duration) bool {

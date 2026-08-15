@@ -41,6 +41,12 @@ func (v *ConfigValidator) validateProcessConfigs(processes []*ProcessConfig, err
 
 	// 第一轮：验证单个进程配置并收集所有进程名称
 	for _, p := range processes {
+		// YAML 中空的 "-" 条目会反序列化为 nil；loader 已提前报错，这里防御性兜底，
+		// 避免直接访问字段导致 panic
+		if p == nil {
+			*errors = append(*errors, "存在空的进程条目")
+			continue
+		}
 		v.validateProcessConfig(p, names, errors)
 	}
 
@@ -121,7 +127,9 @@ func (v *ConfigValidator) validateDependencies(processes []*ProcessConfig, names
 func (v *ConfigValidator) validateDependencyCycles(processes []*ProcessConfig, errors *[]string) {
 	processMap := make(map[string]*ProcessConfig, len(processes))
 	for _, p := range processes {
-		processMap[p.Name] = p
+		if p != nil {
+			processMap[p.Name] = p
+		}
 	}
 
 	visited := map[string]bool{}

@@ -21,6 +21,7 @@ const (
 	defaultMaxHealthCheckFailure = 6
 	defaultShutdownTimeout       = int64(5000)
 	defaultEnabled               = true
+	defaultRestartOnNormalExit   = false
 )
 
 // ControllerConfig 控制器配置。
@@ -46,6 +47,9 @@ type ProcessConfig struct {
 	MaxRestartCount *int   `yaml:"maxRestartCount"`
 	RestartInterval *int64 `yaml:"restartInterval"`
 
+	// RestartOnNormalExit 控制进程以退出码 0 正常退出后是否仍自动重启。
+	RestartOnNormalExit *bool `yaml:"restartOnNormalExit"`
+
 	HealthCheckPort         int    `yaml:"healthCheckPort"`
 	HealthCheckPath         string `yaml:"healthCheckPath"`
 	HealthCheckInterval     *int64 `yaml:"healthCheckInterval"`
@@ -67,6 +71,10 @@ type ProcessConfig struct {
 	ShutdownTimeout *int64   `yaml:"shutdownTimeout"`
 
 	FindProcessCommandLineKeywords []string `yaml:"findProcessCommandLineKeywords"`
+
+	// CleanupByPort 为 true 时，清理操作允许按 healthCheckPort 端口匹配杀进程
+	// （用于清理非本控制器启动的进程）；默认 false，仅告警不杀，避免误杀占用端口的无关程序。
+	CleanupByPort bool `yaml:"cleanupByPort"`
 }
 
 // ApplyDefaults 为所有未显式配置的字段填充默认值。
@@ -92,6 +100,7 @@ func (p *ProcessConfig) ApplyDefaults() {
 	setBool(&p.AutoRestart, defaultAutoRestart)
 	setInt(&p.MaxRestartCount, defaultMaxRestartCount)
 	setInt64(&p.RestartInterval, defaultRestartInterval)
+	setBool(&p.RestartOnNormalExit, defaultRestartOnNormalExit)
 	setInt64(&p.HealthCheckInterval, defaultHealthCheckInterval)
 	setInt64(&p.HealthCheckTimeout, defaultHealthCheckTimeout)
 	setInt64(&p.HealthCheckInitialDelay, defaultHealthCheckInitDelay)
@@ -108,6 +117,9 @@ func (p *ProcessConfig) IsAutoStart() bool { return *p.AutoStart }
 
 // IsAutoRestart 返回是否自动重启。
 func (p *ProcessConfig) IsAutoRestart() bool { return *p.AutoRestart }
+
+// IsRestartOnNormalExit 返回进程以退出码 0 正常退出后是否仍自动重启。
+func (p *ProcessConfig) IsRestartOnNormalExit() bool { return *p.RestartOnNormalExit }
 
 // GetMaxRestartCount 返回最大重启次数，-1 表示无限制。
 func (p *ProcessConfig) GetMaxRestartCount() int { return *p.MaxRestartCount }
@@ -132,6 +144,9 @@ func (p *ProcessConfig) IsEnabled() bool { return *p.Enabled }
 
 // GetShutdownTimeout 返回关闭超时时间（毫秒）。
 func (p *ProcessConfig) GetShutdownTimeout() int64 { return *p.ShutdownTimeout }
+
+// IsCleanupByPort 返回清理时是否允许按健康检查端口匹配杀进程。
+func (p *ProcessConfig) IsCleanupByPort() bool { return p.CleanupByPort }
 
 // WorkingDirectoryFile 返回工作目录的绝对路径。
 func (p *ProcessConfig) WorkingDirectoryFile() string {

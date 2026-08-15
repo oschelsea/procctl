@@ -23,7 +23,16 @@ func killProcessTree(cmd *exec.Cmd) {
 	if cmd == nil || cmd.Process == nil {
 		return
 	}
-	pid := cmd.Process.Pid
+	killProcessTreeByPid(cmd.Process.Pid)
+}
+
+// killProcessTreeByPid 向 pid 领导的进程组发信号终止整棵进程树
+// （本控制器启动的进程均以 Setpgid 成为进程组组长）。
+// 先 SIGTERM 优雅终止，超时后 SIGKILL 强杀。
+func killProcessTreeByPid(pid int) {
+	if pid <= 0 {
+		return
+	}
 	slog.Info(fmt.Sprintf("准备终止进程组 pid=%d", pid))
 
 	_ = syscall.Kill(-pid, syscall.SIGTERM)

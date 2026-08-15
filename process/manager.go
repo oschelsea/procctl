@@ -29,6 +29,7 @@ type ProcessManager struct {
 	locks  map[string]*sync.Mutex
 
 	healthChecker *HealthChecker
+	registry      *PidRegistry
 }
 
 // NewProcessManager 创建进程管理器。
@@ -37,6 +38,11 @@ func NewProcessManager() *ProcessManager {
 		processes: map[string]*model.ManagedProcess{},
 		locks:     map[string]*sync.Mutex{},
 	}
+}
+
+// SetPidRegistry 设置 PID 注册表（可选，nil 表示不启用）。
+func (m *ProcessManager) SetPidRegistry(registry *PidRegistry) {
+	m.registry = registry
 }
 
 // Initialize 初始化进程管理器。
@@ -57,11 +63,34 @@ func (m *ProcessManager) Initialize(configs []*config.ProcessConfig) {
 }
 
 // StartAll 启动所有配置为自动启动且已启用的进程。
+// 无依赖的进程并行启动，有依赖的进程随后按优先级顺序启动。
 func (m *ProcessManager) StartAll() {
 	autoStart := m.sortedByPriority(func(p *model.ManagedProcess) bool {
 		return p.Config().IsAutoStart() && p.Config().IsEnabled()
 	})
+
+	var independent, dependent []*model.ManagedProcess
 	for _, p := range autoStart {
+		if len(p.Config().Dependencies) == 0 {
+			independent = append(independent, p)
+		} else {
+			dependent = append(dependent, p)
+		}
+	}
+
+	if len(independent) > 0 {
+		var wg sync.WaitGroup
+		for _, p := range independent {
+			wg.Add(1)
+			go func(p *model.ManagedProcess) {
+				defer wg.Done()
+				m.startProcessWithDependencies(p)
+			}(p)
+		}
+		wg.Wait()
+	}
+
+	for _, p := range dependent {
 		m.startProcessWithDependencies(p)
 	}
 
@@ -156,7 +185,7 @@ func (m *ProcessManager) doStartProcess(p *model.ManagedProcess) bool {
 		return false
 	}
 
-	cmd, err := m.buildCmd(cfg)
+	cmd, closers, err := m.buildCmd(cfg)
 	if err != nil {
 		slog.Error(fmt.Sprintf("创建进程失败: %s", name), "err", err)
 		return false
@@ -164,39 +193,51 @@ func (m *ProcessManager) doStartProcess(p *model.ManagedProcess) bool {
 
 	if err := cmd.Start(); err != nil {
 		slog.Error(fmt.Sprintf("启动进程失败: %s", name), "err", err)
-		return false
-	}
-
-	// 给进程一点时间启动，检查是否立即退出
-	time.Sleep(100 * time.Millisecond)
-	if !model.IsPidAlive(cmd.Process.Pid) {
-		slog.Error("进程启动后立即退出: " + name)
+		closeClosers(closers)
+		// 标记为崩溃：让自动重启服务把本次启动尝试计入重启次数，
+		// 使 maxRestartCount 对“命令始终无效”的场景也能生效，避免无限重试
 		p.SetStatus(model.Crashed)
-		_ = cmd.Wait()
 		return false
 	}
 
+	// 先登记 cmd 与启动时间，使监控协程能正确识别进程归属，
+	// 且重启节流（1 分钟内崩溃至少等 1 分钟）对立即崩溃的场景同样有效。
 	p.SetCmd(cmd)
-	p.SetStatus(model.Running)
+	p.SetOutputClosers(closers)
 	p.SetStartTime(time.Now())
 
-	// 可见控制台：找到子进程并监控
-	if cfg.VisibleConsole && isWindows {
-		time.Sleep(1000 * time.Millisecond)
-		if targetPid := findTargetChildProcess(cmd.Process.Pid); targetPid > 0 {
-			p.SetChildPid(targetPid)
+	// 通过 exited 通道精确检测“启动后立即退出”（不依赖 kill(pid,0)，
+	// 该方式在 Unix 上对僵尸进程无效）。
+	exited := make(chan int, 1)
+	m.monitorProcessExit(p, cmd, exited)
+
+	select {
+	case exitCode := <-exited:
+		// 进程在启动后 100ms 内退出：同步确定最终状态，
+		// 避免依赖监控协程的异步更新导致状态与重启计数判断出现竞态。
+		if exitCode == 0 && !cfg.IsRestartOnNormalExit() {
+			slog.Info(fmt.Sprintf("进程启动后立即正常退出: %s, 退出码: 0", name))
+			p.SetStatus(model.Stopped)
+		} else {
+			slog.Error(fmt.Sprintf("进程启动后立即异常退出: %s, 退出码: %d", name, exitCode))
+			p.SetStatus(model.Crashed)
 		}
+		p.SetCmd(nil)
+		return false
+	case <-time.After(100 * time.Millisecond):
 	}
 
-	// 监控进程退出
-	m.monitorProcessExit(p, cmd)
+	p.SetStatus(model.Running)
+	p.SetDepStartFailed(false)
+	if m.registry != nil {
+		m.registry.Record(name, cmd.Process.Pid)
+	}
 
 	if cfg.HealthCheckPort > 0 {
 		m.healthChecker.StartProcessHealthCheck(p)
-		slog.Info(fmt.Sprintf("进程启动完成: %s, PID: %d, 健康检查已启动", name, cmd.Process.Pid))
-	} else {
-		slog.Info(fmt.Sprintf("进程启动完成: %s, PID: %d", name, cmd.Process.Pid))
 	}
+
+	slog.Info(fmt.Sprintf("进程启动成功: %s, PID: %d", name, cmd.Process.Pid))
 	return true
 }
 
@@ -217,12 +258,14 @@ func (m *ProcessManager) startProcessWithDependenciesInternal(p *model.ManagedPr
 			dep := m.GetProcess(depName)
 			if dep == nil {
 				slog.Error(fmt.Sprintf("依赖进程不存在: %s (被 %s 依赖)", depName, name))
+				p.SetDepStartFailed(true)
 				return false
 			}
 			if !m.isProcessRunningSuccessfully(dep) {
 				slog.Info(fmt.Sprintf("依赖进程 %s 未运行，先启动它", depName))
 				if !m.startProcessWithDependencies(dep) {
 					slog.Error(fmt.Sprintf("启动依赖进程失败: %s (被 %s 依赖)", depName, name))
+					p.SetDepStartFailed(true)
 					return false
 				}
 			}
@@ -255,20 +298,42 @@ func (m *ProcessManager) isProcessRunningSuccessfully(p *model.ManagedProcess) b
 		if p.GetStatus() != model.Running || !p.IsAlive() {
 			return false
 		}
-		if time.Now().After(deadline) {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
 			slog.Warn(fmt.Sprintf("等待进程 %s 健康检测结果超时，最大等待时间: %dms", cfg.Name, maxWait.Milliseconds()))
 			return false
 		}
-		time.Sleep(100 * time.Millisecond)
+		wait := time.Second
+		if remaining < wait {
+			wait = remaining
+		}
+		// 监听健康状态变化信号及时唤醒（SetHealthy/ResetHealthCheckInfo 会发出信号），
+		// 兜底超时防止信号丢失，避免固定间隔轮询。
+		select {
+		case <-p.HealthWait():
+		case <-time.After(wait):
+		}
 	}
 	return p.IsHealthy() != nil && *p.IsHealthy()
 }
 
-// monitorProcessExit 监控进程退出。
-func (m *ProcessManager) monitorProcessExit(p *model.ManagedProcess, cmd *exec.Cmd) {
-	name := p.Config().Name
+// monitorProcessExit 监控进程退出。进程退出后通过 exited 通道上报退出码
+// （缓冲通道，启动侧超时未接收也不阻塞），并在持有进程锁的情况下更新状态与注册表。
+func (m *ProcessManager) monitorProcessExit(p *model.ManagedProcess, cmd *exec.Cmd, exited chan int) {
+	cfg := p.Config()
+	name := cfg.Name
 	go func() {
-		// 可见控制台模式下监控子进程而非 cmd 进程
+		// 可见控制台模式：找到真实子进程并监控子进程而非 cmd 包装进程
+		if cfg.VisibleConsole && isWindows {
+			deadline := time.Now().Add(2 * time.Second)
+			for time.Now().Before(deadline) {
+				if targetPid := findTargetChildProcess(cmd.Process.Pid); targetPid > 0 {
+					p.SetChildPid(targetPid)
+					break
+				}
+				time.Sleep(100 * time.Millisecond)
+			}
+		}
 		if childPid := p.GetChildPid(); childPid > 0 {
 			slog.Info(fmt.Sprintf("检测到可见控制台子进程，PID: %d，将监控子进程而非cmd进程", childPid))
 			for model.IsPidAlive(childPid) {
@@ -288,9 +353,15 @@ func (m *ProcessManager) monitorProcessExit(p *model.ManagedProcess, cmd *exec.C
 			}
 		}
 
+		// 上报退出码（启动侧用它检测“启动后立即退出”并同步确定状态）
+		exited <- exitCode
+
 		lock := m.getProcessLock(name)
 		lock.Lock()
 		defer lock.Unlock()
+
+		// 无论走哪条退出路径，都关闭本次启动打开的输出文件句柄
+		p.CloseOutputClosers()
 
 		// 执行 stop 时会将 cmd 置空、状态置为 stopped
 		if p.GetCmd() == nil {
@@ -304,9 +375,19 @@ func (m *ProcessManager) monitorProcessExit(p *model.ManagedProcess, cmd *exec.C
 		}
 
 		m.healthChecker.StopProcessHealthCheck(name)
+		if m.registry != nil {
+			m.registry.Remove(name)
+		}
 
-		slog.Error(fmt.Sprintf("进程异常退出: %s, pid:%d, 退出码: %d, 当前状态: %s", name, cmd.Process.Pid, exitCode, p.GetStatus()))
-		p.SetStatus(model.Crashed)
+		// 退出码语义：0 视为正常退出（状态 STOPPED，不触发自动重启，
+		// 除非配置 restartOnNormalExit: true）；非零视为崩溃，进入自动重启流程。
+		if exitCode == 0 && !cfg.IsRestartOnNormalExit() {
+			slog.Info(fmt.Sprintf("进程正常退出: %s, pid:%d", name, cmd.Process.Pid))
+			p.SetStatus(model.Stopped)
+		} else {
+			slog.Error(fmt.Sprintf("进程异常退出: %s, pid:%d, 退出码: %d, 当前状态: %s", name, cmd.Process.Pid, exitCode, p.GetStatus()))
+			p.SetStatus(model.Crashed)
+		}
 		p.SetCmd(nil)
 	}()
 }
@@ -321,27 +402,51 @@ func (m *ProcessManager) stopProcess(p *model.ManagedProcess) bool {
 
 // doStopProcess 停止进程的内部实现（调用者需已持有锁）。
 func (m *ProcessManager) doStopProcess(p *model.ManagedProcess) bool {
-	name := p.Config().Name
+	cfg := p.Config()
+	name := cfg.Name
 
-	if p.GetStatus() == model.Running {
+	switch p.GetStatus() {
+	case model.Running:
 		slog.Info("停止进程: " + name)
 
 		m.healthChecker.StopProcessHealthCheck(name)
 
-		m.TryGracefulShutdown(p.Config())
-
 		cmd := p.GetCmd()
+
+		// 先执行优雅关闭命令，并给进程留出自行退出的时间，超时后再强制终止
+		if strings.TrimSpace(cfg.ShutdownCommand) != "" {
+			m.TryGracefulShutdown(cfg)
+			deadline := time.Now().Add(time.Duration(cfg.GetShutdownTimeout()) * time.Millisecond)
+			for cmd != nil && cmd.Process != nil && model.IsPidAlive(cmd.Process.Pid) && time.Now().Before(deadline) {
+				time.Sleep(200 * time.Millisecond)
+			}
+		}
+
 		if cmd != nil && cmd.Process != nil && model.IsPidAlive(cmd.Process.Pid) {
 			killProcessTree(cmd)
 		}
 
+		if m.registry != nil {
+			m.registry.Remove(name)
+		}
 		p.SetCmd(nil)
 		p.SetStatus(model.Stopped)
 		slog.Info("进程已停止: " + name)
 		return true
+	case model.Crashed:
+		// 进程已自行退出，清除崩溃状态，避免自动重启服务将其重新拉起
+		slog.Info(fmt.Sprintf("进程 %s 已退出，清除崩溃状态", name))
+		m.healthChecker.StopProcessHealthCheck(name)
+		if m.registry != nil {
+			m.registry.Remove(name)
+		}
+		p.SetCmd(nil)
+		p.SetStatus(model.Stopped)
+		return true
+	default:
+		slog.Debug(fmt.Sprintf("进程已经处于停止状态，无需重复停止: %s", name))
+		return true
 	}
-	slog.Debug(fmt.Sprintf("进程已经处于停止状态，无需重复停止: %s", name))
-	return true
 }
 
 // restartProcess 重启进程。
@@ -412,11 +517,11 @@ func (m *ProcessManager) executeGracefulShutdownCommand(cfg *config.ProcessConfi
 	}
 }
 
-// buildCmd 构建并配置进程命令。
-func (m *ProcessManager) buildCmd(cfg *config.ProcessConfig) (*exec.Cmd, error) {
+// buildCmd 构建并配置进程命令，返回命令及需要负责关闭的输出文件句柄。
+func (m *ProcessManager) buildCmd(cfg *config.ProcessConfig) (*exec.Cmd, []io.Closer, error) {
 	dir, err := m.setupWorkingDirectory(cfg)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	args := m.buildCommand(cfg)
 	slog.Info(fmt.Sprintf("启动进程:%s, 执行命令: [%s]", cfg.Name, strings.Join(args, " ")))
@@ -425,8 +530,8 @@ func (m *ProcessManager) buildCmd(cfg *config.ProcessConfig) (*exec.Cmd, error) 
 	cmd.Dir = dir
 	cmd.Env = m.buildEnv(cfg)
 	setupSysProcAttr(cmd)
-	m.configureOutputRedirection(cmd, cfg)
-	return cmd, nil
+	closers := m.configureOutputRedirection(cmd, cfg)
+	return cmd, closers, nil
 }
 
 // buildCommand 构建命令列表，处理可见控制台的特殊情况。
@@ -454,7 +559,7 @@ func (m *ProcessManager) buildCommand(cfg *config.ProcessConfig) []string {
 func (m *ProcessManager) setupWorkingDirectory(cfg *config.ProcessConfig) (string, error) {
 	dir := cfg.WorkingDirectoryFile()
 	if st, err := os.Stat(dir); err != nil || !st.IsDir() {
-		slog.Warn(fmt.Sprintf("工作目录不存在，将自动创建: %s", cfg.WorkingDirectory))
+		slog.Warn(fmt.Sprintf("工作目录不存在，将自动创建: %s (绝对路径: %s)", cfg.WorkingDirectory, dir))
 		if err := os.MkdirAll(dir, 0755); err != nil {
 			return "", fmt.Errorf("无法创建工作目录: %s: %w", cfg.WorkingDirectory, err)
 		}
@@ -462,32 +567,61 @@ func (m *ProcessManager) setupWorkingDirectory(cfg *config.ProcessConfig) (strin
 	return dir, nil
 }
 
-// buildEnv 构建环境变量列表（继承系统环境并用配置覆盖）。
+// buildEnv 构建环境变量列表（继承系统环境并用配置覆盖，按键排序保证确定性）。
+// Windows 环境变量不区分大小写，按大小写不敏感方式合并，避免产生重复键。
 func (m *ProcessManager) buildEnv(cfg *config.ProcessConfig) []string {
-	if cfg.Environment == nil {
-		return os.Environ()
+	base := os.Environ()
+	if len(cfg.Environment) == 0 {
+		return base
 	}
-	envMap := make(map[string]string)
-	for _, kv := range os.Environ() {
-		if i := strings.IndexByte(kv, '='); i >= 0 {
-			envMap[kv[:i]] = kv[i+1:]
+
+	merged := make(map[string]string, len(base)+len(cfg.Environment))
+	displayKeys := make(map[string]string, len(base)+len(cfg.Environment))
+	indexKey := func(k string) string {
+		if isWindows {
+			return strings.ToUpper(k)
 		}
+		return k
+	}
+
+	for _, kv := range base {
+		i := strings.IndexByte(kv, '=')
+		if i < 0 {
+			continue
+		}
+		k, v := kv[:i], kv[i+1:]
+		idx := indexKey(k)
+		displayKeys[idx] = k
+		merged[idx] = v
 	}
 	for k, v := range cfg.Environment {
-		envMap[k] = v
+		idx := indexKey(k)
+		displayKeys[idx] = k
+		merged[idx] = v
 	}
-	env := make([]string, 0, len(envMap))
-	for k, v := range envMap {
-		env = append(env, k+"="+v)
+
+	env := make([]string, 0, len(merged))
+	for idx, v := range merged {
+		env = append(env, displayKeys[idx]+"="+v)
 	}
+	sort.Strings(env)
 	return env
 }
 
-// configureOutputRedirection 配置输出重定向。
-func (m *ProcessManager) configureOutputRedirection(cmd *exec.Cmd, cfg *config.ProcessConfig) {
+// configureOutputRedirection 配置输出重定向，返回打开的文件句柄以便进程退出后关闭。
+func (m *ProcessManager) configureOutputRedirection(cmd *exec.Cmd, cfg *config.ProcessConfig) []io.Closer {
+	var closers []io.Closer
+	openTracked := func(path string) io.Writer {
+		w, f := m.openOutputFile(path)
+		if f != nil {
+			closers = append(closers, f)
+		}
+		return w
+	}
+
 	if cfg.RedirectOutput {
 		if strings.TrimSpace(cfg.StdoutFile) != "" {
-			cmd.Stdout = m.openOutputFile(cfg.StdoutFile)
+			cmd.Stdout = openTracked(cfg.StdoutFile)
 			slog.Info(fmt.Sprintf("进程:%s, 重定向标准输出到文件: %s", cfg.Name, cfg.StdoutFile))
 		} else {
 			cmd.Stdout = io.Discard
@@ -498,7 +632,7 @@ func (m *ProcessManager) configureOutputRedirection(cmd *exec.Cmd, cfg *config.P
 			cmd.Stderr = cmd.Stdout
 			slog.Info(fmt.Sprintf("进程:%s, 重定向错误输出到标准输出", cfg.Name))
 		} else if strings.TrimSpace(cfg.StderrFile) != "" {
-			cmd.Stderr = m.openOutputFile(cfg.StderrFile)
+			cmd.Stderr = openTracked(cfg.StderrFile)
 			slog.Info(fmt.Sprintf("进程:%s, 重定向错误输出到文件: %s", cfg.Name, cfg.StderrFile))
 		} else {
 			cmd.Stderr = io.Discard
@@ -507,21 +641,34 @@ func (m *ProcessManager) configureOutputRedirection(cmd *exec.Cmd, cfg *config.P
 	} else {
 		cmd.Stdout = io.Discard
 		cmd.Stderr = io.Discard
-		slog.Info(fmt.Sprintf("进程:%s, 未启用输出重定向，禁用所有输出", cfg.Name))
+		slog.Debug(fmt.Sprintf("进程:%s, 未启用输出重定向，丢弃所有输出", cfg.Name))
 	}
+	return closers
 }
 
 // openOutputFile 打开输出文件（自动创建父目录），失败时返回 io.Discard。
-func (m *ProcessManager) openOutputFile(path string) io.Writer {
+func (m *ProcessManager) openOutputFile(path string) (io.Writer, *os.File) {
 	if dir := filepath.Dir(path); dir != "" && dir != "." {
 		_ = os.MkdirAll(dir, 0755)
 	}
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
 	if err != nil {
 		slog.Error("无法打开输出文件", "path", path, "err", err)
-		return io.Discard
+		return io.Discard, nil
 	}
-	return f
+	return f, f
+}
+
+// IsManagedRunning 判断给定 PID 是否属于当前正在管理且运行中的进程。
+func (m *ProcessManager) IsManagedRunning(name string, pid int) bool {
+	p := m.GetProcess(name)
+	if p == nil || pid <= 0 {
+		return false
+	}
+	if p.GetStatus() != model.Running {
+		return false
+	}
+	return p.GetPid() == pid || p.GetChildPid() == pid
 }
 
 // GetAllProcesses 返回所有受管进程（副本）。
@@ -575,4 +722,13 @@ func (m *ProcessManager) sortedByPriority(filter func(*model.ManagedProcess) boo
 		}
 	}
 	return result
+}
+
+// closeClosers 关闭一组输出文件句柄（用于启动失败时的清理）。
+func closeClosers(closers []io.Closer) {
+	for _, c := range closers {
+		if c != nil {
+			_ = c.Close()
+		}
+	}
 }

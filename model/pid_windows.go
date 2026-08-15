@@ -2,7 +2,7 @@
 
 package model
 
-import "github.com/shirou/gopsutil/v3/process"
+import "github.com/shirou/gopsutil/v4/process"
 
 // IsPidAlive 判断指定 PID 的进程是否存活（Windows）。
 func IsPidAlive(pid int) bool {

@@ -15,6 +15,9 @@ type AutoRestarter struct {
 
 	mu           sync.Mutex
 	restartTasks map[string]bool
+	depRetryAt   map[string]time.Time
+
+	wg sync.WaitGroup
 
 	stopOnce sync.Once
 	stopCh   chan struct{}
@@ -25,6 +28,7 @@ func NewAutoRestarter(pm *ProcessManager) *AutoRestarter {
 	return &AutoRestarter{
 		processManager: pm,
 		restartTasks:   map[string]bool{},
+		depRetryAt:     map[string]time.Time{},
 		stopCh:         make(chan struct{}),
 	}
 }
@@ -46,15 +50,27 @@ func (a *AutoRestarter) Start() {
 	}()
 }
 
-// Stop 停止自动重启服务。
+// Stop 停止自动重启服务，并等待执行中的重启任务结束。
+// 排队等待的重启任务收到停止信号后立即取消，不会在控制器退出后拉起新进程。
 func (a *AutoRestarter) Stop() {
 	a.stopOnce.Do(func() {
 		slog.Info("停止自动重启服务")
 		close(a.stopCh)
 	})
+
+	done := make(chan struct{})
+	go func() {
+		a.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(30 * time.Second):
+		slog.Warn("等待重启任务超时，继续退出")
+	}
 }
 
-// checkAndRestartProcesses 检查并重启崩溃/不健康的进程。
+// checkAndRestartProcesses 检查并重启崩溃/不健康/依赖启动失败的进程。
 func (a *AutoRestarter) checkAndRestartProcesses() {
 	slog.Debug("检查需要重启的进程")
 	const stabilityThreshold = 60 * time.Minute
@@ -80,6 +96,12 @@ func (a *AutoRestarter) checkAndRestartProcesses() {
 		}
 		lock.Unlock()
 
+		// 此前因依赖启动失败的进程，依赖就绪后定期重试启动
+		if cfg.IsAutoStart() && p.IsDepStartFailed() && p.GetStatus() == model.Stopped {
+			a.scheduleDepRetry(p)
+			continue
+		}
+
 		if !cfg.IsAutoRestart() {
 			continue
 		}
@@ -91,8 +113,10 @@ func (a *AutoRestarter) checkAndRestartProcesses() {
 		}
 
 		if cfg.GetMaxRestartCount() >= 0 && p.GetRestartCount() >= cfg.GetMaxRestartCount() {
-			slog.Warn(fmt.Sprintf("进程已达到最大重启次数，不再自动重启: %s, 当前: %d, 最大: %d",
-				name, p.GetRestartCount(), cfg.GetMaxRestartCount()))
+			if p.MarkRestartExhausted() {
+				slog.Warn(fmt.Sprintf("进程已达到最大重启次数，不再自动重启: %s, 当前: %d, 最大: %d",
+					name, p.GetRestartCount(), cfg.GetMaxRestartCount()))
+			}
 			continue
 		}
 
@@ -131,21 +155,84 @@ func (a *AutoRestarter) scheduleRestart(p *model.ManagedProcess, reason string) 
 	p.IncrementRestartCount()
 	currentCount := p.GetRestartCount()
 
+	a.wg.Add(1)
 	go func() {
+		defer a.wg.Done()
 		defer a.markDone(name)
 
 		select {
 		case <-a.stopCh:
+			p.DecrementRestartCount()
 			return
 		case <-time.After(restartInterval):
+		}
+		// 定时器触发后再次确认未收到停止信号，避免在控制器退出后拉起新进程
+		select {
+		case <-a.stopCh:
+			p.DecrementRestartCount()
+			return
+		default:
 		}
 
 		success := a.processManager.restartProcess(p, false)
 		if success {
 			slog.Info(fmt.Sprintf("进程自动重启成功: %s, 重启次数: %d", name, currentCount))
+			return
+		}
+		if p.GetStatus() == model.Crashed {
+			// 进程被拉起但立即异常退出（或命令始终无效）：本次尝试计入重启次数、
+			// 不回滚，保证 maxRestartCount 保护对“启动即崩溃”的场景生效，
+			// 避免计数震荡导致无限重试
+			slog.Error("进程自动重启失败（启动后立即退出）: " + name)
+			return
+		}
+		p.DecrementRestartCount()
+		slog.Error("进程自动重启失败: " + name)
+	}()
+}
+
+// scheduleDepRetry 调度依赖启动失败进程的重试启动（按重启间隔节流）。
+func (a *AutoRestarter) scheduleDepRetry(p *model.ManagedProcess) {
+	name := p.Config().Name
+
+	a.mu.Lock()
+	if a.restartTasks[name] {
+		a.mu.Unlock()
+		return
+	}
+	if nextAt, ok := a.depRetryAt[name]; ok && time.Now().Before(nextAt) {
+		a.mu.Unlock()
+		slog.Debug(fmt.Sprintf("进程 %s 的依赖重试尚未到期，跳过", name))
+		return
+	}
+	// 重试间隔沿用 restartInterval，但不小于 10 秒，避免依赖长期不可用时高频重试
+	interval := time.Duration(p.Config().GetRestartInterval()) * time.Millisecond
+	if interval < 10*time.Second {
+		interval = 10 * time.Second
+	}
+	a.depRetryAt[name] = time.Now().Add(interval)
+	a.restartTasks[name] = true
+	a.mu.Unlock()
+
+	slog.Info(fmt.Sprintf("进程 %s 此前因依赖启动失败，尝试重新启动", name))
+	a.wg.Add(1)
+	go func() {
+		defer a.wg.Done()
+		defer a.markDone(name)
+
+		select {
+		case <-a.stopCh:
+			return
+		default:
+		}
+
+		if a.processManager.StartProcess(name) {
+			slog.Info(fmt.Sprintf("进程 %s 启动成功（依赖已就绪）", name))
+			a.mu.Lock()
+			delete(a.depRetryAt, name)
+			a.mu.Unlock()
 		} else {
-			p.DecrementRestartCount()
-			slog.Error("进程自动重启失败: " + name)
+			slog.Debug(fmt.Sprintf("进程 %s 依赖仍未就绪，稍后再重试", name))
 		}
 	}()
 }
