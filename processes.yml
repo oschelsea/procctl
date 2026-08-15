@@ -1,4 +1,4 @@
-# 进程控制器配置文件（与 Java 版本格式完全兼容）
+# 进程控制器配置文件
 
 processes:
   # 示例1：控制台服务（每 5 秒输出一次状态）
@@ -61,3 +61,4 @@ processes:
   #   priority: 30
   #   autoStart: true
   #   autoRestart: true
+

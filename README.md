@@ -1,6 +1,6 @@
-# 进程控制器（Go 版）
+# 进程控制器
 
-通用的进程启停管理工具，支持进程崩溃时自动重启。本项目是 Java 版 `process-controller` 的 Go 重写，配置文件格式与 Java 版兼容。
+通用的进程启停管理工具，支持进程崩溃时自动重启，以单一静态二进制部署。
 
 ## 功能特点
 
@@ -16,6 +16,7 @@
 - PID 注册表：记录本控制器启动的进程，清理时精确定位，避免误杀无关进程
 - 单实例运行（文件锁）
 - 一键运维命令（`start`/`stop`/`status`/`restart`）+ 状态文件 + 控制文件，便于脚本化与多产品部署
+- 开机自启（`install`/`uninstall`）：Windows 服务注册 / Linux systemd unit，服务名按产品目录名生成
 
 ## 技术栈
 
@@ -68,6 +69,12 @@ go build -o example/test_port_service.exe ./example/test_port_service
 # 用 systemd / Windows 服务包装器托管控制器时也用它（前台运行、外部守护）
 ./procctl processes.yml --daemon
 
+# 安装开机自启服务（Windows 服务 / Linux systemd，需在管理员/root 下执行）
+./procctl install
+
+# 卸载开机自启服务
+./procctl uninstall
+
 # 查看帮助 / 版本号
 ./procctl --help
 ./procctl --version
@@ -81,6 +88,8 @@ go build -o example/test_port_service.exe ./example/test_port_service
 | `stop` | 控制器在运行：写入 `shutdown` 控制命令并等待优雅退出（最长 120 秒）；控制器未运行：直接按 PID 注册表清理残留进程。执行完保证“无受管进程在跑”；`--force` 超时后强杀控制器并兜底清理 |
 | `status` | 读取 `data/status.json` 输出控制器与各进程状态；超过 30 秒未更新视为过期 |
 | `restart` | 先 `stop` 再 `start` |
+| `install` | 安装开机自启服务；Windows 注册为 Windows 服务（Automatic），Linux 写入 systemd unit 并 enable |
+| `uninstall` | 卸载开机自启服务；删除服务/unit，并停止对应服务 |
 
 ### 交互式命令
 
@@ -108,7 +117,7 @@ go build -o example/test_port_service.exe ./example/test_port_service
 
 ## 配置文件
 
-配置文件与 Java 版 `processes.yml` 兼容，示例见根目录 [`processes.yml`](./processes.yml)。
+配置文件为 YAML 格式，示例见根目录 [`processes.yml`](./processes.yml)。
 
 ```yaml
 processes:
@@ -173,6 +182,8 @@ processes:
 
 - 同时输出到控制台（stderr）与日志文件（默认 `logs/procctl.log`，可用 `loggingDir` 修改目录）；
 - 日志文件按大小滚动：单文件 32MB，最多保留 20 个归档（`procctl.1.log` ~ `procctl.20.log`）；
+- `start` 后台守护模式下不输出到终端（stdout/stderr 被丢弃），滚动文件是守护模式的唯一日志来源；主流程 panic 由控制器兜底捕获并写入日志；
+- Linux 安装为 systemd 服务时，标准输出/错误由 systemd 收集到 journald（`journalctl -u procctl-<产品>` 查看）；
 - 日志级别由 `LOG_LEVEL` 控制：debug/info/warn/error（默认 info）。
 
 ## 行为说明
@@ -237,33 +248,31 @@ processes:
 
 ```
 procctl/
-├── main.go                 # 入口：参数解析、运维操作分发、文件锁、信号处理
-├── control.go              # 状态文件/控制文件/运维操作（start/stop/status/restart）
-├── detach_windows.go       # Windows 脱离控制台启动守护进程
-├── detach_unix.go          # Unix setsid 启动守护进程
-├── config/
-│   ├── config.go           # 配置模型（ControllerConfig / ProcessConfig）
-│   ├── loader.go           # YAML 加载 + 节点级占位符解析 + 后处理
-│   ├── placeholder.go      # 占位符解析 + LATEST_SEMANTIC_VERSION
-│   └── validator.go        # 配置校验（依赖/循环依赖检测）
-├── model/
-│   ├── status.go           # 进程状态（STOPPED/RUNNING/CRASHED）
-│   ├── managed_process.go  # 受管进程状态机
-│   ├── pid_unix.go         # Unix 进程存活检测
-│   └── pid_windows.go      # Windows 进程存活检测
-├── process/
-│   ├── manager.go          # 进程启停/依赖/输出重定向
-│   ├── health.go           # 端口 + HTTP 健康检查
-│   ├── restarter.go        # 自动重启调度（含依赖失败重试）
-│   ├── cleaner.go          # 遗留进程清理（注册表 + 关键字）
-│   ├── registry.go         # PID 注册表（持久化）
-│   ├── tree_unix.go        # Unix 进程树终止
-│   └── tree_windows.go     # Windows 进程树终止
-├── cli/
-│   └── shell.go            # 交互式命令（help/status/start/stop/stop-all/...）
-├── example/
-│   ├── console_service/    # 控制台服务示例
-│   └── test_port_service/  # 端口服务示例
+├── main.go                 # 薄入口：参数解析与运维操作分发
+├── internal/               # 内部实现（不对外暴露为库 API）
+│   ├── app/                # 控制器运行期：实例锁、进程编排、状态文件、控制文件、日志
+│   │   ├── runtime.go      # 运行流程（RunController / ControllerRuntime / 信号处理）
+│   │   ├── status.go       # 状态快照与状态文件（StatusWriter / status.json）
+│   │   ├── control_loop.go # 控制文件监听（shutdown / stop-all / start / stop / restart）
+│   │   ├── logging.go      # 滚动日志 + 日志初始化
+│   │   ├── logging_test.go # 滚动日志测试
+│   │   └── status_test.go  # 状态文件测试
+│   ├── control/            # 运维操作：start/stop/status/restart（状态文件 + 控制文件协作）
+│   │   ├── ops.go
+│   │   └── ops_test.go
+│   ├── platform/           # 平台相关：守护进程脱离会话启动（Windows DETACHED / Unix setsid）
+│   │   ├── detach_windows.go
+│   │   └── detach_unix.go
+│   └── service/            # 开机自启服务：服务名生成、Windows 服务、Linux systemd
+│       ├── name.go
+│       ├── name_test.go
+│       ├── service_windows.go
+│       └── service_linux.go
+├── config/                 # 配置模型、YAML 加载、占位符解析、校验
+├── model/                  # 进程状态与受管进程状态机、平台 PID 存活检测
+├── process/                # 进程管理器、健康检查、自动重启、清理、PID 注册表、进程树终止
+├── cli/                    # 交互式命令（help/status/start/stop/stop-all/...）
+├── example/                # 示例服务（console_service / test_port_service）
 ├── scripts/                # 产品一键启停脚本模板（bat + sh）
 └── processes.yml           # 示例配置
 ```
@@ -310,15 +319,44 @@ D:/products/
 
 > 注意：不要直接杀控制器进程来完成“停止”，那样被管进程会成为孤儿（虽然下次启动或再次执行 `stop` 时可依据 PID 注册表清理）。标准做法是使用 `stop`。
 
-## 与 Java 版的差异
+### 开机自启
 
-| 项 | Java 版 | Go 版 |
-| --- | --- | --- |
-| 部署 | 需要 JRE 17 | 单一静态二进制 |
-| 进程树终止 | `ProcessHandle.children()` 递归 | Unix：进程组信号；Windows：`taskkill /T` |
-| 端口查找 | netstat/lsof/ss 命令解析 | gopsutil 连接映射 |
-| 日志 | SLF4J + Logback | 标准库 `log/slog` |
-| 文件锁 | `FileChannel.tryLock()` | gofrs/flock |
-| 退出码 0 | 按崩溃处理并重启 | 视为正常退出，不重启（可用 `restartOnNormalExit` 恢复旧行为） |
-| 清理依据 | 端口 + 命令行关键字 | PID 注册表优先，关键字兜底；仅凭端口的未知进程不杀 |
-| 新增字段 | — | `restartOnNormalExit`（Go 版新增，YAML 中可省略） |
+在**产品根目录**执行 `install`，即可注册控制器开机自启。服务名由目录名生成：`procctl-<目录名清理后>`，因此不同产品目录互不冲突。
+
+**Windows**
+
+```powershell
+# 以管理员身份在 PowerShell 中执行
+D:\products\productA\procctl.exe install
+
+# 查看/启动/停止服务
+sc query procctl-producta
+net start procctl-producta
+net stop procctl-producta
+
+# 卸载
+D:\products\productA\procctl.exe uninstall
+```
+
+Windows 服务以 `Automatic` 启动类型运行，内部使用 `--service --workdir <产品目录> --config <配置>`，服务停止时走优雅关闭流程（等待启动完成、停止自动重启、按优先级逆序停进程）。
+
+**Linux**
+
+```bash
+# 需要 root
+cd /opt/products/productA
+sudo ./procctl install
+
+# 查看/启动/停止服务
+systemctl status procctl-producta
+sudo systemctl start procctl-producta
+sudo systemctl stop procctl-producta
+
+# 卸载
+sudo ./procctl uninstall
+```
+
+Linux 下 `install` 会生成 `/etc/systemd/system/procctl-<产品目录>.service`，unit 内部以 `procctl <config> --daemon` 前台运行，并由 systemd 的 `Restart=on-failure` 守护控制器。
+
+> 开机自启的服务名仅基于产品目录名。同一台机器上的多个产品应使用不同目录名；同名目录会导致服务名冲突。
+

@@ -1,9 +1,11 @@
-package main
+package app
 
 import (
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 )
 
@@ -120,4 +122,38 @@ func (w *sizeRollingWriter) Close() error {
 		return err
 	}
 	return nil
+}
+
+var logWriter *sizeRollingWriter
+
+// SetupLogging 配置日志输出：同时输出到控制台（stderr）和文件（默认 logs/procctl.log）。
+// 控制台日志走 stderr，避免与交互式命令行的 stdout 输出互相干扰。
+func SetupLogging() {
+	level := slog.LevelInfo
+	switch strings.ToLower(os.Getenv("LOG_LEVEL")) {
+	case "debug":
+		level = slog.LevelDebug
+	case "warn":
+		level = slog.LevelWarn
+	case "error":
+		level = slog.LevelError
+	}
+	opts := &slog.HandlerOptions{Level: level}
+	consoleHandler := slog.NewTextHandler(os.Stderr, opts)
+
+	logDir := os.Getenv("loggingDir")
+	if logDir == "" {
+		logDir = "logs"
+	}
+	logWriter = newSizeRollingWriter(logDir, "procctl", 32*1024*1024, 20)
+	fileHandler := slog.NewTextHandler(logWriter, opts)
+
+	slog.SetDefault(slog.New(slog.NewMultiHandler(consoleHandler, fileHandler)))
+}
+
+// CloseLogWriter 关闭日志文件句柄。
+func CloseLogWriter() {
+	if logWriter != nil {
+		_ = logWriter.Close()
+	}
 }
