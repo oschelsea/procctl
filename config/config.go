@@ -14,7 +14,7 @@ const (
 	defaultAutoStart             = true
 	defaultAutoRestart           = true
 	defaultMaxRestartCount       = -1
-	defaultRestartInterval       = int64(5000)
+	defaultRestartInterval       = int64(1000)
 	defaultHealthCheckInterval   = int64(10000)
 	defaultHealthCheckTimeout    = int64(5000)
 	defaultHealthCheckInitDelay  = int64(10000)

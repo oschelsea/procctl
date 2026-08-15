@@ -134,7 +134,7 @@ processes:
     autoStart: true
     autoRestart: true
     maxRestartCount: -1
-    restartInterval: 5000
+    restartInterval: 1000
     restartOnNormalExit: false
     healthCheckPort: 3000
     healthCheckPath: "/health"
@@ -195,7 +195,7 @@ processes:
 - 设置 `restartOnNormalExit: true` 可让退出码 0 也按崩溃处理并重启。
 - 显式 `stop` 一个已崩溃的进程会清除其崩溃状态，不会被自动重启重新拉起。
 - 达到 `maxRestartCount` 后停止自动重启（仅提示一次），手动 `start`/`restart` 会重置计数。
-- 防崩溃循环：进程启动后不到 1 分钟就崩溃，下次重启至少等待 1 分钟；其余情况按 `restartInterval` 等待。
+- 防崩溃循环：进程启动后不到 1 分钟就崩溃，下次重启至少等待 1 分钟；其余情况按 `restartInterval`（默认 1000ms）等待。
 - 稳定运行超过 60 分钟的进程会自动重置重启计数。
 - 因依赖启动失败而未能启动的进程会被标记，并由自动重启服务定期重试（间隔取 `restartInterval` 且不小于 10 秒），依赖就绪后自动拉起。
 
