@@ -183,6 +183,11 @@ func (m *ManagedProcess) IsAlive() bool {
 // MarkExited 标记进程已退出（由退出监控协程调用）。
 func (m *ManagedProcess) MarkExited() { m.exited.Store(true) }
 
+// HasExited 返回进程是否已退出（cmd.Wait 已返回）。
+// 用于 doStopProcess 中辅助判断：Unix 上僵尸进程 IsPidAlive 返回 true，
+// 但 cmd.Wait 返回后本标记已置位，可避免不必要的强杀。
+func (m *ManagedProcess) HasExited() bool { return m.exited.Load() }
+
 // IsHealthy 返回健康检查结果；nil 表示尚未产生结果。
 func (m *ManagedProcess) IsHealthy() *bool {
 	m.mu.RLock()

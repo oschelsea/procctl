@@ -20,6 +20,9 @@ import (
 
 var isWindows = runtime.GOOS == "windows"
 
+// restartGracePeriod 重启时停止旧进程与启动新进程之间的等待时间。
+const restartGracePeriod = 1 * time.Second
+
 // ProcessManager 进程管理器。
 type ProcessManager struct {
 	mu        sync.RWMutex
@@ -45,12 +48,14 @@ func NewProcessManager() *ProcessManager {
 }
 
 // SetPidRegistry 设置 PID 注册表（可选，nil 表示不启用）。
+// 必须在 Initialize 之前调用，初始化完成后不得再修改。
 func (m *ProcessManager) SetPidRegistry(registry *PidRegistry) {
 	m.registry = registry
 }
 
 // SetRestartNotify 注册崩溃/不健康事件通知回调。
 // 进程崩溃或健康检查判死时，管理器调用该回调，使自动重启服务无需等待轮询周期。
+// 必须在 Start 之前调用，初始化完成后不得再修改。
 func (m *ProcessManager) SetRestartNotify(fn func()) {
 	m.restartNotify = fn
 }
@@ -122,10 +127,12 @@ func (m *ProcessManager) StartAll() {
 	}
 }
 
-// StopAll 停止所有进程（按优先级逆序）。
+// StopAll 停止所有运行中或已崩溃的进程（按优先级逆序）。
+// 同时将 Crashed 状态的进程置为 Stopped，防止自动重启服务将其重新拉起。
 func (m *ProcessManager) StopAll() {
 	toStop := m.sortedByPriority(func(p *model.ManagedProcess) bool {
-		return p.GetStatus() == model.Running && p.Config().IsEnabled()
+		st := p.GetStatus()
+		return (st == model.Running || st == model.Crashed) && p.Config().IsEnabled()
 	})
 	sort.SliceStable(toStop, func(i, j int) bool {
 		return toStop[i].Config().GetPriority() > toStop[j].Config().GetPriority()
@@ -143,7 +150,7 @@ func (m *ProcessManager) Stop() {
 	m.StopAll()
 }
 
-// StartProcess 按名称启动进程。
+// StartProcess 按名称启动进程（用户主动操作），同时重置重启计数。
 func (m *ProcessManager) StartProcess(name string) bool {
 	p := m.GetProcess(name)
 	if p == nil {
@@ -154,6 +161,8 @@ func (m *ProcessManager) StartProcess(name string) bool {
 		slog.Warn(fmt.Sprintf("进程 %s 已被禁用，无法启动", name))
 		return false
 	}
+	// 用户主动启动：重置重启计数（atomic 操作，与自动重启服务的短暂竞态可接受）
+	p.ResetRestartCount()
 	return m.startProcessWithDependencies(p)
 }
 
@@ -167,7 +176,7 @@ func (m *ProcessManager) StopProcess(name string) bool {
 	return m.stopProcess(p)
 }
 
-// RestartProcess 按名称重启进程。
+// RestartProcess 按名称重启进程（用户主动操作），同时重置重启计数。
 func (m *ProcessManager) RestartProcess(name string) bool {
 	slog.Info("重启进程: " + name)
 	p := m.GetProcess(name)
@@ -175,6 +184,8 @@ func (m *ProcessManager) RestartProcess(name string) bool {
 		slog.Error("进程不存在: " + name)
 		return false
 	}
+	// 用户主动重启：重置重启计数（atomic 操作，与自动重启服务的短暂竞态可接受）
+	p.ResetRestartCount()
 	return m.restartProcess(p, true)
 }
 
@@ -247,6 +258,22 @@ func (m *ProcessManager) doStartProcess(p *model.ManagedProcess) bool {
 		p.SetCmd(nil)
 		return false
 	case <-time.After(100 * time.Millisecond):
+	}
+
+	// 100ms 已过，再次非阻塞检查：防止进程恰好在超时后、此处之前退出，
+	// 监控协程已将状态设为 Stopped/Crashed，此时不应覆盖为 Running。
+	select {
+	case exitCode := <-exited:
+		if exitCode == 0 && !cfg.IsRestartOnNormalExit() {
+			slog.Info(fmt.Sprintf("进程启动后立即正常退出: %s, 退出码: 0", name))
+			p.SetStatus(model.Stopped)
+		} else {
+			slog.Error(fmt.Sprintf("进程启动后立即异常退出: %s, 退出码: %d", name, exitCode))
+			p.SetStatus(model.Crashed)
+		}
+		p.SetCmd(nil)
+		return false
+	default:
 	}
 
 	p.SetStatus(model.Running)
@@ -449,12 +476,14 @@ func (m *ProcessManager) doStopProcess(p *model.ManagedProcess) bool {
 		if strings.TrimSpace(cfg.ShutdownCommand) != "" {
 			m.TryGracefulShutdown(cfg)
 			deadline := time.Now().Add(time.Duration(cfg.GetShutdownTimeout()) * time.Millisecond)
-			for cmd != nil && cmd.Process != nil && model.IsPidAlive(cmd.Process.Pid) && time.Now().Before(deadline) {
+			// 同时检查 exited 标记：Unix 上僵尸进程 IsPidAlive 返回 true，
+			// 但 cmd.Wait 返回后 exited 已置位，以此避免误判为仍存活。
+			for cmd != nil && cmd.Process != nil && !p.HasExited() && model.IsPidAlive(cmd.Process.Pid) && time.Now().Before(deadline) {
 				time.Sleep(200 * time.Millisecond)
 			}
 		}
 
-		if cmd != nil && cmd.Process != nil && model.IsPidAlive(cmd.Process.Pid) {
+		if cmd != nil && cmd.Process != nil && !p.HasExited() && model.IsPidAlive(cmd.Process.Pid) {
 			killProcessTree(cmd)
 		}
 
@@ -498,7 +527,7 @@ func (m *ProcessManager) restartProcess(p *model.ManagedProcess, checkDependenci
 		return false
 	}
 
-	time.Sleep(1000 * time.Millisecond)
+	time.Sleep(restartGracePeriod)
 
 	if checkDependencies {
 		// 已持有当前进程锁，避免 sync.Mutex 不可重入导致的死锁

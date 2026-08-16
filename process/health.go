@@ -95,7 +95,9 @@ func (h *HealthChecker) Stop() {
 func (h *HealthChecker) performProcessHealthCheck(p *model.ManagedProcess) {
 	name := p.Config().Name
 
-	// 进程正在执行启停操作时跳过
+	// 进程正在执行启停操作时跳过。
+	// 注意：TryLock 后立即 Unlock 存在 TOCTOU 窗口，但影响有限——
+	// 最多导致一次对正在停止的进程执行健康检查，不影响最终状态正确性。
 	lock := h.processManager.getProcessLock(name)
 	if !lock.TryLock() {
 		slog.Debug("进程正在执行启停操作，跳过健康检查: " + name)

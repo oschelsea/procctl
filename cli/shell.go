@@ -59,9 +59,6 @@ func (s *Shell) processCommand(line string) {
 		s.showStatus(args)
 	case "start":
 		if args != "" {
-			if mp := s.pm.GetProcess(args); mp != nil {
-				mp.ResetRestartCount()
-			}
 			s.pm.StartProcess(args)
 		} else {
 			fmt.Println("请指定要启动的进程名称")
@@ -74,9 +71,6 @@ func (s *Shell) processCommand(line string) {
 		}
 	case "restart":
 		if args != "" {
-			if mp := s.pm.GetProcess(args); mp != nil {
-				mp.ResetRestartCount()
-			}
 			s.pm.RestartProcess(args)
 		} else {
 			fmt.Println("请指定要重启的进程名称")

@@ -21,7 +21,7 @@ type PidRecord struct {
 type PidRegistry struct {
 	path string
 
-	mu      sync.Mutex
+	mu      sync.RWMutex
 	records map[string]PidRecord
 }
 
@@ -67,8 +67,8 @@ func (r *PidRegistry) Get(name string) (PidRecord, bool) {
 	if r == nil {
 		return PidRecord{}, false
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
+	r.mu.RLock()
+	defer r.mu.RUnlock()
 	rec, ok := r.records[name]
 	return rec, ok
 }
@@ -78,8 +78,8 @@ func (r *PidRegistry) All() []PidRecord {
 	if r == nil {
 		return nil
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
+	r.mu.RLock()
+	defer r.mu.RUnlock()
 	result := make([]PidRecord, 0, len(r.records))
 	for _, rec := range r.records {
 		result = append(result, rec)

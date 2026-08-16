@@ -52,11 +52,14 @@ type StatusWriter struct {
 
 	mu    sync.Mutex
 	state string
+
+	stopOnce sync.Once
+	stopCh   chan struct{}
 }
 
 // NewStatusWriter 创建状态写入器。
 func NewStatusWriter(pm *process.ProcessManager, path, configFile string) *StatusWriter {
-	return &StatusWriter{pm: pm, path: path, configFile: configFile, state: "STARTING"}
+	return &StatusWriter{pm: pm, path: path, configFile: configFile, state: "STARTING", stopCh: make(chan struct{})}
 }
 
 // SetState 更新控制器阶段状态（RUNNING/STOPPING/STOPPED）。
@@ -73,10 +76,22 @@ func (w *StatusWriter) Start() {
 		w.WriteNow()
 		ticker := time.NewTicker(statusInterval)
 		defer ticker.Stop()
-		for range ticker.C {
-			w.WriteNow()
+		for {
+			select {
+			case <-w.stopCh:
+				return
+			case <-ticker.C:
+				w.WriteNow()
+			}
 		}
 	}()
+}
+
+// Stop 停止周期写入协程。
+func (w *StatusWriter) Stop() {
+	w.stopOnce.Do(func() {
+		close(w.stopCh)
+	})
 }
 
 // WriteNow 立即写入当前状态快照。
@@ -87,8 +102,9 @@ func (w *StatusWriter) WriteNow() {
 	w.write(w.snapshot(state))
 }
 
-// WriteFinal 关闭前写入最终状态快照（STOPPED）。
+// WriteFinal 先停止周期写入，再写入最终状态快照（STOPPED），防止被后续周期写入覆盖。
 func (w *StatusWriter) WriteFinal() {
+	w.Stop()
 	w.mu.Lock()
 	w.state = "STOPPED"
 	w.mu.Unlock()

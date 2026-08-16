@@ -42,14 +42,15 @@ func NewPlaceholderResolver() *PlaceholderResolver {
 }
 
 // resolveValue 按优先级解析单个占位符：环境变量 -> 内置变量 -> 默认值。
-func (r *PlaceholderResolver) resolveValue(key, defaultValue string) (string, error) {
+// hasDefault 表示占位符是否声明了默认值（区分 ${KEY} 与 ${KEY:}，后者默认值为空字符串）。
+func (r *PlaceholderResolver) resolveValue(key string, defaultValue string, hasDefault bool) (string, error) {
 	if v, ok := os.LookupEnv(key); ok {
 		return v, nil
 	}
 	if v, ok := r.builtin[key]; ok {
 		return v, nil
 	}
-	if defaultValue != "" {
+	if hasDefault {
 		return defaultValue, nil
 	}
 	if key == LatestSemanticVersion {
@@ -69,7 +70,10 @@ func (r *PlaceholderResolver) Resolve(text string) (string, error) {
 		if sub == nil {
 			return m
 		}
-		val, err := r.resolveValue(sub[1], sub[2])
+		// sub[1]=key, sub[2]=冒号后的默认值（可能为空字符串）
+		// 通过原始匹配中是否包含 ':' 来判断是否声明了默认值
+		hasDefault := strings.Contains(m[2:len(m)-1], ":")
+		val, err := r.resolveValue(sub[1], sub[2], hasDefault)
 		if err != nil {
 			if firstErr == nil {
 				firstErr = err
@@ -212,7 +216,7 @@ func (v semanticVersion) String() string {
 
 // resolveBoolean 解析布尔类型的环境变量。
 func (r *PlaceholderResolver) resolveBoolean(key string, defaultValue bool) bool {
-	v, err := r.resolveValue(key, strconv.FormatBool(defaultValue))
+	v, err := r.resolveValue(key, strconv.FormatBool(defaultValue), true)
 	if err != nil {
 		return defaultValue
 	}

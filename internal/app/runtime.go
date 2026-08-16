@@ -61,6 +61,9 @@ type ControllerRuntime struct {
 	startOnce    sync.Once
 	startDone    chan struct{}
 	shutdownOnce sync.Once
+
+	// reportStopCh 用于停止状态报告协程
+	reportStopCh chan struct{}
 }
 
 // NewControllerRuntime 加载配置、初始化管理器、状态文件、清理器与自动重启服务。
@@ -88,6 +91,7 @@ func NewControllerRuntime(configFile, dir string) (*ControllerRuntime, error) {
 		sw:            sw,
 		autoRestarter: autoRestarter,
 		startDone:     make(chan struct{}),
+		reportStopCh:  make(chan struct{}),
 	}
 	return rt, nil
 }
@@ -100,7 +104,7 @@ func (rt *ControllerRuntime) StartProcesses() {
 		rt.autoRestarter.Start()
 		go func() {
 			defer recoverPanic("状态报告")
-			reportStatusLoop(rt.pm)
+			reportStatusLoop(rt.pm, rt.reportStopCh)
 		}()
 		close(rt.startDone)
 	})
@@ -115,6 +119,8 @@ func (rt *ControllerRuntime) DoShutdown() {
 		case <-time.After(30 * time.Second):
 			slog.Warn("等待进程启动完成超时，继续执行关闭")
 		}
+		// 停止状态报告协程
+		close(rt.reportStopCh)
 		rt.sw.SetState("STOPPING")
 		rt.autoRestarter.Stop()
 		rt.pm.Stop()
@@ -194,13 +200,23 @@ func recoverPanic(scope string) {
 }
 
 // reportStatusLoop 启动 60 秒后输出首次状态报告，之后每 10 分钟输出一次。
-func reportStatusLoop(pm *process.ProcessManager) {
-	time.Sleep(60 * time.Second)
+// 收到 stopCh 信号后退出。
+func reportStatusLoop(pm *process.ProcessManager, stopCh <-chan struct{}) {
+	select {
+	case <-stopCh:
+		return
+	case <-time.After(60 * time.Second):
+	}
 	reportStatus(pm)
 	ticker := time.NewTicker(10 * time.Minute)
 	defer ticker.Stop()
-	for range ticker.C {
-		reportStatus(pm)
+	for {
+		select {
+		case <-stopCh:
+			return
+		case <-ticker.C:
+			reportStatus(pm)
+		}
 	}
 }
 

@@ -104,7 +104,9 @@ func (a *AutoRestarter) checkAndRestartProcesses() {
 			}
 		}
 
-		// 进程正在启停中，跳过
+		// 进程正在启停中，跳过。
+		// 注意：TryLock 后立即 Unlock 存在 TOCTOU 窗口，但这是可接受的——
+		// restartTasks 去重 + restartProcess 内部 TryLock 双重防护确保不会重复执行。
 		lock := a.processManager.getProcessLock(name)
 		if !lock.TryLock() {
 			slog.Debug(fmt.Sprintf("进程 %s 正在执行启停中，不能执行重启检测", name))

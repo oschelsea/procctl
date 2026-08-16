@@ -47,9 +47,14 @@ func (c *ProcessCleaner) CleanupOrphanedProcesses(pm *ProcessManager) {
 }
 
 func (c *ProcessCleaner) cleanupOne(cfg *config.ProcessConfig, pm *ProcessManager) {
-	// 若配置了优雅关闭命令，先尝试执行
+	// 若配置了优雅关闭命令，先尝试执行，并等待一段时间让目标进程退出
 	if strings.TrimSpace(cfg.ShutdownCommand) != "" {
 		pm.TryGracefulShutdown(cfg)
+		gracefulWait := time.Duration(cfg.GetShutdownTimeout()) * time.Millisecond
+		if gracefulWait <= 0 {
+			gracefulWait = 3 * time.Second
+		}
+		time.Sleep(gracefulWait)
 	}
 
 	pidSources := map[int]string{}
