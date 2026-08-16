@@ -199,22 +199,28 @@ func (s *ProcessSupervisor) request(ctx context.Context, request any) error {
 }
 
 func (s *ProcessSupervisor) Close(ctx context.Context) error {
-	if err := s.Stop(ctx); err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
-		// 停止失败（如 STOP_FAILED）不阻断关闭：事件循环与定时器仍应停止。
+	// 用独立 context 停止进程，避免调用方 ctx 取消导致关闭流程中断
+	stopCtx, stopCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer stopCancel()
+	if err := s.Stop(stopCtx); err != nil {
 		slog.Warn("supervisor 关闭前停止进程失败，继续关闭", "name", s.spec.Name, "err", err)
 	}
+
+	// closeRequest 也使用独立 context，确保事件循环一定能收到关闭指令
+	closeCtx, closeCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer closeCancel()
 	reply := make(chan struct{}, 1)
 	select {
 	case <-s.loopDone:
 		return nil
-	case <-ctx.Done():
-		return ctx.Err()
+	case <-closeCtx.Done():
+		return fmt.Errorf("发送关闭指令超时: %s", s.spec.Name)
 	case s.mailbox <- closeRequest{reply: reply}:
 	}
 	select {
 	case <-reply:
-	case <-ctx.Done():
-		return ctx.Err()
+	case <-closeCtx.Done():
+		return fmt.Errorf("等待 supervisor 关闭完成超时: %s", s.spec.Name)
 	}
 
 	done := make(chan struct{})
@@ -225,8 +231,8 @@ func (s *ProcessSupervisor) Close(ctx context.Context) error {
 	select {
 	case <-done:
 		return nil
-	case <-ctx.Done():
-		return ctx.Err()
+	case <-closeCtx.Done():
+		return fmt.Errorf("等待工作协程退出超时: %s", s.spec.Name)
 	}
 }
 

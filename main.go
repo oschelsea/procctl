@@ -155,7 +155,7 @@ func printUsage() {
 	fmt.Println()
 	fmt.Println("用法:")
 	fmt.Println("  procctl [config.yml]                前台交互模式运行控制器")
-	fmt.Println("  procctl [config.yml] --daemon       前台守护进程模式运行（调试用）")
+	fmt.Println("  procctl [config.yml] --daemon       前台守护进程模式运行（start 底层同款，输出保留在终端）")
 	fmt.Println("  procctl start [config.yml]          后台启动控制器并等待就绪（推荐）")
 	fmt.Println("  procctl stop [config.yml] [--force] 优雅停止控制器及所有受管进程")
 	fmt.Println("  procctl restart [config.yml]        重启控制器")

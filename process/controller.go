@@ -3,6 +3,7 @@ package process
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"sort"
 	"sync"
 	"time"
@@ -50,15 +51,19 @@ func NewController(specs []config.ProcessSpec, registry *PidRegistry) (*Controll
 
 func (c *Controller) StartProcess(ctx context.Context, name string) error {
 	c.opMu.Lock()
-	defer c.opMu.Unlock()
 	if err := c.ensureAcceptingStarts(); err != nil {
+		c.opMu.Unlock()
 		return err
 	}
 	if _, ok := c.specs[name]; !ok {
+		c.opMu.Unlock()
 		return fmt.Errorf("进程不存在: %s", name)
 	}
 	closure := map[string]bool{}
 	c.addDependencyClosure(name, closure)
+	// specs/supervisors/topo 初始化后只读，释放锁后继续访问是安全的
+	c.opMu.Unlock()
+
 	if len(c.specs[name].Dependencies) > 0 {
 		if err := c.supervisors[name].waitForDependencies(ctx); err != nil {
 			c.notifyDependencyFailed(name, err)
@@ -103,17 +108,22 @@ func (c *Controller) StopProcess(ctx context.Context, name string) error {
 
 func (c *Controller) RestartProcess(ctx context.Context, name string) error {
 	c.opMu.Lock()
-	defer c.opMu.Unlock()
 	if err := c.ensureAcceptingStarts(); err != nil {
+		c.opMu.Unlock()
 		return err
 	}
 	spec, ok := c.specs[name]
 	if !ok {
+		c.opMu.Unlock()
 		return fmt.Errorf("进程不存在: %s", name)
 	}
 	if !spec.Enabled {
+		c.opMu.Unlock()
 		return fmt.Errorf("进程 %s 已禁用", name)
 	}
+	// specs/supervisors 初始化后只读，释放锁后继续访问是安全的
+	c.opMu.Unlock()
+
 	for _, dependency := range spec.Dependencies {
 		if err := c.startDependencyTree(ctx, dependency); err != nil {
 			return err
@@ -124,8 +134,8 @@ func (c *Controller) RestartProcess(ctx context.Context, name string) error {
 
 func (c *Controller) StartAll(ctx context.Context) []ProcessOperationResult {
 	c.opMu.Lock()
-	defer c.opMu.Unlock()
 	if err := c.ensureAcceptingStarts(); err != nil {
+		c.opMu.Unlock()
 		return []ProcessOperationResult{{Name: "*", Err: err}}
 	}
 	selected := map[string]bool{}
@@ -134,9 +144,14 @@ func (c *Controller) StartAll(ctx context.Context) []ProcessOperationResult {
 			c.addDependencyClosure(name, selected)
 		}
 	}
+	// specs/supervisors 初始化后只读，释放锁后继续访问是安全的
+	c.opMu.Unlock()
+
 	for name := range selected {
 		if len(c.specs[name].Dependencies) > 0 {
-			_ = c.supervisors[name].waitForDependencies(ctx)
+			if err := c.supervisors[name].waitForDependencies(ctx); err != nil {
+				slog.Warn("设置依赖等待状态失败", "name", name, "err", err)
+			}
 		}
 	}
 	levels := c.levels(selected)
@@ -217,6 +232,8 @@ func (c *Controller) BeginShutdown() {
 }
 
 func (c *Controller) Snapshots() []ProcessSnapshot {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	result := make([]ProcessSnapshot, 0, len(c.supervisors))
 	for _, supervisor := range c.supervisors {
 		result = append(result, supervisor.Snapshot())
@@ -226,6 +243,8 @@ func (c *Controller) Snapshots() []ProcessSnapshot {
 }
 
 func (c *Controller) Snapshot(name string) (ProcessSnapshot, bool) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	supervisor, ok := c.supervisors[name]
 	if !ok {
 		return ProcessSnapshot{}, false

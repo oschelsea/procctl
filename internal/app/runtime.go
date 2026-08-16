@@ -269,8 +269,9 @@ func reportStatus(controller *process.Controller) {
 }
 
 // DataDir 返回数据目录（用于锁文件、PID 注册表、状态文件与本机 RPC 端点）。
+// 目录由环境变量 DATA_DIR 指定，默认为 data。
 func DataDir() string {
-	if v := os.Getenv("dataDir"); v != "" {
+	if v := os.Getenv("DATA_DIR"); v != "" {
 		return v
 	}
 	return "data"

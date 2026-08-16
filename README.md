@@ -25,13 +25,16 @@ go build -o example/test_port_service ./example/test_port_service
 
 # 前台交互模式
 ./procctl processes.yml
+
+# 前台守护模式（不进入 Shell，stdout/stderr 仍输出到终端，便于调试）
+./procctl processes.yml --daemon
 ```
 
 Windows 使用 `procctl.exe`。仓库的 `scripts/` 目录提供可复制到产品目录的一键启停脚本。
 
 ## 配置
 
-配置使用 ersion: 2 的嵌套格式。duration 可写成 Go 时长字符串（如 `750ms`、`10s`、`5m`），也可写整数毫秒。相对路径统一以 YAML 文件所在目录为基准。
+配置采用 `version: 2` 的嵌套格式。duration 可写成 Go 时长字符串（如 `750ms`、`10s`、`5m`），也可写整数毫秒。相对路径统一以 YAML 文件所在目录为基准。
 
 ```yaml
 version: 2
@@ -52,16 +55,16 @@ processes:
       visibleConsole: false
 
     restart:
-      policy: on-failure       # never | on-failure | always
-      maxAttempts: 20          # -1 表示无限重试
+      policy: on-failure # never | on-failure | always
+      maxAttempts: 20 # -1 表示无限重试
       initialDelay: 1s
       maxDelay: 5m
       multiplier: 2
-      jitter: 0.2              # ±20%，范围 [0, 1)
+      jitter: 0.2 # ±20%，范围 [0, 1)
       resetAfter: 1h
 
     health:
-      type: http               # disabled | tcp | http
+      type: http # disabled | tcp | http
       address: 127.0.0.1:8080
       path: /health
       initialDelay: 5s
@@ -133,16 +136,16 @@ min(maxDelay, initialDelay × multiplier^(n-1))
 
 ## 控制与状态
 
-守护模式通过本机 RPC 接收命令：
+后台守护（`procctl start` 拉起）与前台守护（`--daemon`）是同一运行模式，都通过本机 RPC 接收命令：
 
 - Linux/Unix：数据目录下权限为 `0600` 的 Unix socket。
 - Windows：仅 SYSTEM、Administrators 和当前所有者可访问的 named pipe。
 
-CLI 的 `start`、`stop`、`restart`、`status` 以 RPC 为权威通道。每个连接只承载一个 JSON 请求/响应；`status.json` 仅作为外部监控和 RPC 不可用时的最后快照，不再承担控制职责。
+前台交互模式（不带参数）不启动 RPC 服务，交互命令直接在进程内执行。CLI 的 `start`、`stop`、`restart`、`status` 以 RPC 为权威通道。每个连接只承载一个 JSON 请求/响应；`status.json` 仅作为外部监控和 RPC 不可用时的最后快照，不再承担控制职责。
 
 `status.json` 的 `schemaVersion` 为 `2`，包含 Controller 状态及每个进程的 phase、desired state、health、PID、generation、重启次数、下次重启时间、最后退出和最后错误。状态写入协程可等待关闭，最终 `STOPPED` 快照不会被周期写入覆盖。
 
-数据目录默认是 `data/`，可用 `dataDir` 环境变量修改：
+数据目录默认是 `data/`，可用 `DATA_DIR` 环境变量修改：
 
 - `.procctl.lock`：单实例和离线清理互斥锁。
 - `pids.json`：PID、generation、Controller 实例 ID 和命令指纹。
@@ -167,19 +170,36 @@ Controller 启动前以及离线执行 `stop` 时会清理上次异常退出留�
 
 ## CLI 与服务
 
+运行模式有三种：
+
+- `procctl [config.yml]`：前台交互模式，进入 Shell 手动控制。
+- `procctl [config.yml] --daemon`：前台守护模式，不进入 Shell，启动 RPC 服务；`procctl start` 与 Linux systemd 服务同样以此模式运行。手动前台运行时 stdout/stderr 保留在终端，便于调试。
+- `procctl start [config.yml]`：后台拉起守护进程并等待就绪，日常推荐。
+
+两种前台模式共享同一套控制器核心（进程编排、依赖、健康检查、自动重启、优雅关闭与状态快照），差异仅在入口形态与外部控制通道：
+
+| 维度 | 前台交互模式 | 前台守护模式（`--daemon`） |
+| --- | --- | --- |
+| 交互 Shell | 有，命令在进程内直接执行 | 无 |
+| 本机 RPC 服务 | 不启动，外部 `start`/`stop`/`status`/`restart` 无法连接 | 启动，外部命令可用 |
+| 主动退出 | `exit`/`quit` 或 stdin 关闭 | RPC `shutdown` 请求 |
+| 典型用途 | 手动观察与逐进程控制 | 前台观察输出、调试 |
+
+两种前台模式收到首个 `SIGINT`/`SIGTERM` 都会优雅关闭，再次收到信号则强制退出。
+
 ```text
 procctl start [config.yml]
 procctl stop [config.yml] [--force]
 procctl status
 procctl restart [config.yml] [--force]
-procctl [config.yml]              # 交互模式
+procctl [config.yml]              # 前台交互模式
 procctl [config.yml] --daemon     # 前台守护模式
 procctl install | uninstall
 ```
 
-`[config.yml]` 是配置文件路径的占位符，可省略；省略时默认加载当前目录下的 `processes.yml`，若不存在则自动回退到 `config.yml`。快速开始示例使用仓库自带的 `processes.yml`，因此两者写法等价。
+`[config.yml]` 是配置文件路径的占位符，可省略：省略时默认加载当前目录下的 `processes.yml`，不存在则回退到 `config.yml`。仓库根目录自带 `processes.yml`，因此快速开始中 `./procctl processes.yml` 与省略参数等价。
 
-交互模式支持 `status [name]`、`list`、`start <name>`、`stop <name>`、`restart <name>`、`stop-all`、`exit`。
+交互模式在 Shell 内支持 `status [name]`、`list`、`start <name>`、`stop <name>`、`restart <name>`、`stop-all`、`exit`/`quit`。
 
 在管理员/root 权限下运行 `install`：Windows 注册 Automatic Windows Service，Linux 安装并 enable `procctl-<目录名>.service`。一台机器部署多个产品时，每个产品应使用独立目录、配置、数据目录和服务名。
 
@@ -187,14 +207,30 @@ procctl install | uninstall
 
 ## 日志与环境变量
 
-日志同时写入 stderr 和 `logs/procctl.log`，单文件 32 MiB，最多保留 20 个归档。守护模式的 stdout/stderr 被丢弃，应通过日志文件或 systemd journal 排查。
+日志同时写入 stderr 和 `logs/procctl.log`（目录由 `LOGGING_DIR` 指定），单文件 32 MiB，最多保留 20 个归档。后台守护（`start` 拉起）分离会话并丢弃 stdout/stderr，应通过日志文件或 systemd journal 排查；手动前台运行 `--daemon` 时 stderr 仍输出到终端，便于调试。
+
+以下均为进程环境变量，在启动 `procctl` 前设置，启动时读取一次；`start` 拉起的守护进程会继承当前环境：
 
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
-| `dataDir` | `data` | 锁、PID、状态与 RPC 端点目录 |
-| `loggingDir` | `logs` | 日志目录 |
-| `LOG_LEVEL` | `info` | `debug`、`info`、`warn`、`error` |
-| `<NAME>_ENABLED` | YAML 值 | 覆盖单进程 enabled |
+| `DATA_DIR` | `data` | 数据目录（锁、PID、状态与 RPC 端点），相对路径基于工作目录 |
+| `LOGGING_DIR` | `logs` | 日志目录，日志文件为 `procctl.log` |
+| `LOG_LEVEL` | `info` | 日志级别：`debug`、`info`、`warn`、`error`（大小写不敏感） |
+| `<NAME>_ENABLED` | YAML 值 | 覆盖单进程启用状态，取值 `true`/`false`/`1`/`0`，无效时回退 YAML |
+
+```text
+# PowerShell
+$env:DATA_DIR = 'D:\app\data'; $env:LOGGING_DIR = 'D:\app\logs'; $env:LOG_LEVEL = 'debug'
+
+# CMD
+set DATA_DIR=D:\app\data
+
+# bash
+export DATA_DIR=/srv/app/data LOG_LEVEL=debug
+./procctl start processes.yml
+```
+
+`<NAME>_ENABLED` 的命名规则见「占位符」一节。Windows 服务模式固定使用产品目录下的 `data/`，不读取 `DATA_DIR`；systemd 服务如需设置环境变量，应在 unit 的 `Environment=` 中配置。
 
 ## 开发与验证
 
@@ -203,8 +239,6 @@ go test ./...
 go vet ./...
 go test ./process -count=5
 ```
-
-并发问题审计记录见 [docs/concurrency-audit.md](./docs/concurrency-audit.md)。
 
 主要目录：
 

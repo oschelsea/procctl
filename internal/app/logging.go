@@ -141,7 +141,8 @@ func SetupLogging() {
 	opts := &slog.HandlerOptions{Level: level}
 	consoleHandler := slog.NewTextHandler(os.Stderr, opts)
 
-	logDir := os.Getenv("loggingDir")
+	// 日志目录由环境变量 LOGGING_DIR 指定，默认为 logs。
+	logDir := os.Getenv("LOGGING_DIR")
 	if logDir == "" {
 		logDir = "logs"
 	}

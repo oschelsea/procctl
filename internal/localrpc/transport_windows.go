@@ -97,15 +97,24 @@ func (l *pipeListener) Close() error {
 		return nil
 	}
 	l.closed = true
+	activeHandle := l.active
 	l.mu.Unlock()
-	// 用一次本地连接唤醒阻塞中的 ConnectNamedPipe。直接从另一 goroutine
-	// CloseHandle 在部分 Windows 版本上也可能等待同步 ConnectNamedPipe 返回。
+
+	// 用一次本地连接唤醒阻塞中的 ConnectNamedPipe。
+	woken := false
 	name, err := windows.UTF16PtrFromString(l.name)
 	if err == nil {
 		if handle, openErr := windows.CreateFile(name, windows.GENERIC_READ|windows.GENERIC_WRITE, 0, nil, windows.OPEN_EXISTING, 0, 0); openErr == nil {
 			_ = windows.CloseHandle(handle)
+			woken = true
 		}
 	}
+
+	// 后备：虚拟连接失败时直接关闭正在等待的 pipe handle，强制唤醒 ConnectNamedPipe
+	if !woken && activeHandle != windows.InvalidHandle {
+		_ = windows.CloseHandle(activeHandle)
+	}
+
 	return nil
 }
 
