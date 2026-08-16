@@ -312,7 +312,7 @@ func (m *ProcessManager) startProcessWithDependenciesInternal(p *model.ManagedPr
 			}
 			if !m.isProcessRunningSuccessfully(dep) {
 				slog.Info(fmt.Sprintf("依赖进程 %s 未运行，先启动它", depName))
-				if !m.startProcessWithDependencies(dep) {
+				if !m.startProcessWithDependencies(dep) && !m.isProcessRunningSuccessfully(dep) {
 					slog.Error(fmt.Sprintf("启动依赖进程失败: %s (被 %s 依赖)", depName, name))
 					p.SetDepStartFailed(true)
 					return false

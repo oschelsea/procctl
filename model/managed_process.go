@@ -261,6 +261,18 @@ func (m *ManagedProcess) SetHealthCheckCancel(cancel context.CancelFunc) {
 	m.mu.Unlock()
 }
 
+// CancelHealthCheck 原子地取消并清除健康检查取消函数。
+func (m *ManagedProcess) CancelHealthCheck() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.healthCheckCancel != nil {
+		m.healthCheckCancel()
+		m.healthCheckCancel = nil
+		return true
+	}
+	return false
+}
+
 // SetOutputClosers 记录本次启动打开的输出文件句柄。
 func (m *ManagedProcess) SetOutputClosers(closers []io.Closer) {
 	m.mu.Lock()

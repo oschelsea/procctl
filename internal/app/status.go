@@ -53,6 +53,8 @@ type StatusWriter struct {
 	mu    sync.Mutex
 	state string
 
+	ioMu sync.Mutex
+
 	stopOnce sync.Once
 	stopCh   chan struct{}
 }
@@ -139,6 +141,8 @@ func (w *StatusWriter) snapshot(state string) *ControllerStatus {
 }
 
 func (w *StatusWriter) write(st *ControllerStatus) {
+	w.ioMu.Lock()
+	defer w.ioMu.Unlock()
 	data, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {
 		slog.Warn("序列化状态文件失败", "err", err)

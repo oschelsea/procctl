@@ -392,5 +392,5 @@ type statusWriterForTest struct {
 }
 
 func (s *statusWriterForTest) SetState(state string) {}
-func (s *statusWriterForTest) WriteNow()              {}
-func (s *statusWriterForTest) WriteFinal()             {}
+func (s *statusWriterForTest) WriteNow()             {}
+func (s *statusWriterForTest) WriteFinal()           {}

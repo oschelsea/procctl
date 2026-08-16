@@ -38,14 +38,24 @@ func killProcessTreeByPid(pid int) {
 	_ = syscall.Kill(-pid, syscall.SIGTERM)
 
 	deadline := time.Now().Add(2 * time.Second)
-	for model.IsPidAlive(pid) && time.Now().Before(deadline) {
+	for isProcessGroupAlive(pid) && time.Now().Before(deadline) {
 		time.Sleep(100 * time.Millisecond)
 	}
 
-	if model.IsPidAlive(pid) {
+	if isProcessGroupAlive(pid) {
 		slog.Warn(fmt.Sprintf("强制终止进程组: pid=%d", pid))
 		_ = syscall.Kill(-pid, syscall.SIGKILL)
 	}
+}
+
+// isProcessGroupAlive 检查以 pid 为组长的进程组中是否仍有进程存活。
+func isProcessGroupAlive(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	// 向 -pid 发送信号 0：若进程组中仍有至少一个存活进程，返回 nil 或 EPERM；若进程组已全部退出则返回 ESRCH
+	err := syscall.Kill(-pid, 0)
+	return err == nil || err == syscall.EPERM
 }
 
 // findTargetChildProcess 在 Unix 上不可见控制台模式，返回 0。

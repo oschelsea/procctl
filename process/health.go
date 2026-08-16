@@ -73,9 +73,7 @@ func (h *HealthChecker) StopProcessHealthCheck(name string) {
 	if p == nil {
 		return
 	}
-	if cancel := p.GetHealthCheckCancel(); cancel != nil {
-		cancel()
-		p.SetHealthCheckCancel(nil)
+	if p.CancelHealthCheck() {
 		slog.Debug("停止进程健康检查: " + name)
 	}
 }
@@ -84,10 +82,7 @@ func (h *HealthChecker) StopProcessHealthCheck(name string) {
 func (h *HealthChecker) Stop() {
 	slog.Info("停止所有进程健康检查")
 	for _, p := range h.processManager.GetAllProcesses() {
-		if cancel := p.GetHealthCheckCancel(); cancel != nil {
-			cancel()
-			p.SetHealthCheckCancel(nil)
-		}
+		p.CancelHealthCheck()
 	}
 }
 

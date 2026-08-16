@@ -62,9 +62,19 @@ func killProcessTreeByPid(pid int) {
 
 	// 第二步：强制终止仍存活的进程
 	slog.Warn(fmt.Sprintf("强制终止进程树: pid=%d", pid))
-	c = exec.Command("taskkill", "/pid", strconv.Itoa(pid), "/T", "/F")
-	if out, err := c.CombinedOutput(); err != nil {
-		slog.Error(fmt.Sprintf("强制终止进程树失败: pid=%d, 输出: %s", pid, strings.TrimSpace(string(out))), "err", err)
+	if model.IsPidAlive(pid) {
+		c = exec.Command("taskkill", "/pid", strconv.Itoa(pid), "/T", "/F")
+		if out, err := c.CombinedOutput(); err != nil {
+			slog.Error(fmt.Sprintf("强制终止进程树失败: pid=%d, 输出: %s", pid, strings.TrimSpace(string(out))), "err", err)
+		}
+	}
+
+	// 防御性兜底：若根节点已先行退出（导致 taskkill /T 无法执行）或 taskkill 后仍有孤儿子孙进程残留，逐个强制终止
+	for _, dp := range descendants {
+		if model.IsPidAlive(dp) {
+			slog.Warn(fmt.Sprintf("强制终止残留子进程: pid=%d", dp))
+			forceKillProcess(dp)
+		}
 	}
 }
 
