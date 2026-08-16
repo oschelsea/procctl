@@ -1,0 +1,329 @@
+package config
+
+import (
+	"bytes"
+	"fmt"
+	"log/slog"
+	"math"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"time"
+
+	"gopkg.in/yaml.v3"
+)
+
+// 运行时配置默认值。
+const (
+	defaultMaxAttempts         = -1
+	defaultRestartInitialDelay = time.Second
+	defaultRestartMaxDelay     = 5 * time.Minute
+	defaultRestartMultiplier   = 2.0
+	defaultRestartJitter       = 0.20
+	defaultRestartResetAfter   = time.Hour
+	defaultHealthInitialDelay  = 10 * time.Second
+	defaultHealthInterval      = 10 * time.Second
+	defaultHealthTimeout       = 5 * time.Second
+	defaultFailureThreshold    = 6
+	defaultShutdownTimeout     = 5 * time.Second
+)
+
+type yamlDuration struct{ time.Duration }
+
+func (d *yamlDuration) UnmarshalYAML(node *yaml.Node) error {
+	if node.Kind != yaml.ScalarNode {
+		return fmt.Errorf("duration 必须是字符串或整数")
+	}
+	if milliseconds, err := strconv.ParseInt(node.Value, 10, 64); err == nil {
+		if milliseconds > math.MaxInt64/int64(time.Millisecond) || milliseconds < math.MinInt64/int64(time.Millisecond) {
+			return fmt.Errorf("duration 毫秒值溢出: %s", node.Value)
+		}
+		d.Duration = time.Duration(milliseconds) * time.Millisecond
+		return nil
+	}
+	value, err := time.ParseDuration(node.Value)
+	if err != nil {
+		return fmt.Errorf("无效 duration %q: %w", node.Value, err)
+	}
+	d.Duration = value
+	return nil
+}
+
+// fileConfig 是 YAML 输入 DTO。
+type fileConfig struct {
+	Version   int            `yaml:"version"`
+	Processes []*processFile `yaml:"processes"`
+}
+
+type processFile struct {
+	Name         string       `yaml:"name"`
+	DisplayName  string       `yaml:"displayName"`
+	Enabled      *bool        `yaml:"enabled"`
+	Priority     int          `yaml:"priority"`
+	AutoStart    *bool        `yaml:"autoStart"`
+	Dependencies []string     `yaml:"dependencies"`
+	Exec         execFile     `yaml:"exec"`
+	Restart      restartFile  `yaml:"restart"`
+	Health       *healthFile  `yaml:"health"`
+	Shutdown     shutdownFile `yaml:"shutdown"`
+	Output       outputFile   `yaml:"output"`
+	Cleanup      cleanupFile  `yaml:"cleanup"`
+}
+
+type execFile struct {
+	Command        string            `yaml:"command"`
+	Args           []string          `yaml:"args"`
+	WorkingDir     string            `yaml:"workingDirectory"`
+	Environment    map[string]string `yaml:"environment"`
+	VisibleConsole bool              `yaml:"visibleConsole"`
+}
+
+type restartFile struct {
+	Policy       RestartPolicy `yaml:"policy"`
+	MaxAttempts  *int          `yaml:"maxAttempts"`
+	InitialDelay *yamlDuration `yaml:"initialDelay"`
+	MaxDelay     *yamlDuration `yaml:"maxDelay"`
+	Multiplier   *float64      `yaml:"multiplier"`
+	Jitter       *float64      `yaml:"jitter"`
+	ResetAfter   *yamlDuration `yaml:"resetAfter"`
+}
+
+type healthFile struct {
+	Type             HealthType    `yaml:"type"`
+	Address          string        `yaml:"address"`
+	Path             string        `yaml:"path"`
+	InitialDelay     *yamlDuration `yaml:"initialDelay"`
+	Interval         *yamlDuration `yaml:"interval"`
+	Timeout          *yamlDuration `yaml:"timeout"`
+	FailureThreshold *int          `yaml:"failureThreshold"`
+}
+
+type shutdownFile struct {
+	Command string        `yaml:"command"`
+	Args    []string      `yaml:"args"`
+	Timeout *yamlDuration `yaml:"timeout"`
+}
+
+type outputFile struct {
+	Redirect              bool   `yaml:"redirect"`
+	StdoutFile            string `yaml:"stdoutFile"`
+	StderrFile            string `yaml:"stderrFile"`
+	RedirectErrorToStdout bool   `yaml:"redirectErrorToStdout"`
+}
+
+type cleanupFile struct {
+	CommandLineKeywords []string `yaml:"commandLineKeywords"`
+	ByPort              bool     `yaml:"byPort"`
+}
+
+// decodeFile 严格解码嵌套格式配置并构建不可变运行时配置。
+func (l *ConfigLoader) decodeFile(root *yaml.Node, baseDir string) (*ControllerConfig, error) {
+	data, err := yaml.Marshal(root)
+	if err != nil {
+		return nil, fmt.Errorf("解析配置文件失败: %w", err)
+	}
+	decoder := yaml.NewDecoder(bytes.NewReader(data))
+	decoder.KnownFields(true)
+	var raw fileConfig
+	if err := decoder.Decode(&raw); err != nil {
+		return nil, fmt.Errorf("解析配置文件失败: %w", err)
+	}
+	if raw.Version != CurrentVersion {
+		return nil, fmt.Errorf("不支持的配置版本: %d", raw.Version)
+	}
+	if len(raw.Processes) == 0 {
+		return nil, fmt.Errorf("进程配置列表不能为空")
+	}
+	config := &ControllerConfig{Version: CurrentVersion, Specs: make([]ProcessSpec, 0, len(raw.Processes))}
+	for index, item := range raw.Processes {
+		if item == nil {
+			return nil, fmt.Errorf("配置文件中存在空的进程条目（processes 第 %d 项），请检查 YAML 格式", index+1)
+		}
+		spec, err := l.buildSpec(*item, baseDir)
+		if err != nil {
+			return nil, err
+		}
+		config.Specs = append(config.Specs, spec)
+	}
+	if err := validateSpecs(config.Specs); err != nil {
+		return nil, err
+	}
+	slog.Debug(fmt.Sprintf("配置加载完成，进程数量: %d", len(config.Specs)))
+	return config, nil
+}
+
+// buildSpec 将 YAML DTO 转换为运行时配置：填充默认值、解析相对路径与占位符。
+func (l *ConfigLoader) buildSpec(item processFile, baseDir string) (ProcessSpec, error) {
+	workDir := strings.TrimSpace(item.Exec.WorkingDir)
+	if workDir == "" {
+		workDir = baseDir
+	} else if !filepath.IsAbs(workDir) {
+		workDir = filepath.Join(baseDir, workDir)
+	}
+	// 工作目录本身可能含占位符，先解析，供后续版本号查找使用
+	workDir = l.resolveLatestIn(workDir, workDir)
+	absWorkDir, err := filepath.Abs(workDir)
+	if err != nil {
+		return ProcessSpec{}, fmt.Errorf("进程 %s 工作目录无效: %w", item.Name, err)
+	}
+	workDir = absWorkDir
+
+	args := make([]string, len(item.Exec.Args))
+	for i, arg := range item.Exec.Args {
+		args[i] = l.resolveLatestIn(arg, workDir)
+	}
+	shutdownArgs := make([]string, len(item.Shutdown.Args))
+	for i, arg := range item.Shutdown.Args {
+		shutdownArgs[i] = l.resolveLatestIn(arg, workDir)
+	}
+	environment := make(map[string]string, len(item.Exec.Environment))
+	for key, value := range item.Exec.Environment {
+		environment[key] = l.resolveLatestIn(value, workDir)
+	}
+
+	restart := RestartSpec{
+		Policy:       item.Restart.Policy,
+		MaxAttempts:  defaultMaxAttempts,
+		InitialDelay: defaultRestartInitialDelay,
+		MaxDelay:     defaultRestartMaxDelay,
+		Multiplier:   defaultRestartMultiplier,
+		Jitter:       defaultRestartJitter,
+		ResetAfter:   defaultRestartResetAfter,
+	}
+	if restart.Policy == "" {
+		restart.Policy = RestartOnFailure
+	}
+	if item.Restart.MaxAttempts != nil {
+		restart.MaxAttempts = *item.Restart.MaxAttempts
+	}
+	if item.Restart.InitialDelay != nil {
+		restart.InitialDelay = item.Restart.InitialDelay.Duration
+	}
+	if item.Restart.MaxDelay != nil {
+		restart.MaxDelay = item.Restart.MaxDelay.Duration
+	}
+	if item.Restart.Multiplier != nil {
+		restart.Multiplier = *item.Restart.Multiplier
+	}
+	if item.Restart.Jitter != nil {
+		restart.Jitter = *item.Restart.Jitter
+	}
+	if item.Restart.ResetAfter != nil {
+		restart.ResetAfter = item.Restart.ResetAfter.Duration
+	}
+
+	health := HealthSpec{Type: HealthDisabled}
+	if item.Health != nil {
+		health = HealthSpec{
+			Type:             item.Health.Type,
+			Address:          item.Health.Address,
+			Path:             item.Health.Path,
+			InitialDelay:     defaultHealthInitialDelay,
+			Interval:         defaultHealthInterval,
+			Timeout:          defaultHealthTimeout,
+			FailureThreshold: defaultFailureThreshold,
+		}
+		if health.Type == "" {
+			health.Type = HealthTCP
+		}
+		if item.Health.InitialDelay != nil {
+			health.InitialDelay = item.Health.InitialDelay.Duration
+		}
+		if item.Health.Interval != nil {
+			health.Interval = item.Health.Interval.Duration
+		}
+		if item.Health.Timeout != nil {
+			health.Timeout = item.Health.Timeout.Duration
+		}
+		if item.Health.FailureThreshold != nil {
+			health.FailureThreshold = *item.Health.FailureThreshold
+		}
+	}
+
+	shutdownTimeout := defaultShutdownTimeout
+	if item.Shutdown.Timeout != nil {
+		shutdownTimeout = item.Shutdown.Timeout.Duration
+	}
+
+	enabled := true
+	if item.Enabled != nil {
+		enabled = *item.Enabled
+	}
+	autoStart := true
+	if item.AutoStart != nil {
+		autoStart = *item.AutoStart
+	}
+	// 通过环境变量控制进程启用状态，例如 web-app -> WEB_APP_ENABLED
+	if item.Name != "" {
+		envVarName := strings.ToUpper(strings.ReplaceAll(item.Name, "-", "_")) + "_ENABLED"
+		enabled = l.placeholder.resolveBoolean(envVarName, enabled)
+		slog.Debug(fmt.Sprintf("进程 %s 的启用状态设置为: %v", item.Name, enabled))
+	}
+
+	return ProcessSpec{
+		Name:         item.Name,
+		DisplayName:  item.DisplayName,
+		Enabled:      enabled,
+		Priority:     item.Priority,
+		AutoStart:    autoStart,
+		Dependencies: append([]string(nil), item.Dependencies...),
+		Exec: ExecSpec{
+			Command:        resolveCommandPath(l.resolveLatestIn(item.Exec.Command, workDir), workDir),
+			Args:           args,
+			WorkingDir:     workDir,
+			Environment:    environment,
+			VisibleConsole: item.Exec.VisibleConsole,
+		},
+		Restart: restart,
+		Health:  health,
+		Shutdown: ShutdownSpec{
+			Command: resolveCommandPath(l.resolveLatestIn(item.Shutdown.Command, workDir), workDir),
+			Args:    shutdownArgs,
+			Timeout: shutdownTimeout,
+		},
+		Output: OutputSpec{
+			Redirect:              item.Output.Redirect,
+			StdoutFile:            resolveOptionalPath(l.resolveLatestIn(item.Output.StdoutFile, workDir), workDir),
+			StderrFile:            resolveOptionalPath(l.resolveLatestIn(item.Output.StderrFile, workDir), workDir),
+			RedirectErrorToStdout: item.Output.RedirectErrorToStdout,
+		},
+		Cleanup: CleanupSpec{
+			CommandLineKeywords: append([]string(nil), item.Cleanup.CommandLineKeywords...),
+			ByPort:              item.Cleanup.ByPort,
+		},
+	}, nil
+}
+
+// resolveCommandPath 解析启动/关闭命令：
+//   - Windows 上将命令中的 "/" 替换为 "\"
+//   - 若命令文件在工作目录下存在，则返回其绝对路径
+func resolveCommandPath(command, workDir string) string {
+	if command == "" {
+		return command
+	}
+	parsed := command
+	if runtime.GOOS == "windows" && strings.Contains(command, "/") {
+		parsed = strings.ReplaceAll(command, "/", "\\")
+	}
+	full := filepath.Join(workDir, parsed)
+	if st, err := os.Stat(full); err == nil && !st.IsDir() {
+		if abs, err := filepath.Abs(full); err == nil {
+			return abs
+		}
+	}
+	return parsed
+}
+
+func resolveOptionalPath(path, base string) string {
+	path = strings.TrimSpace(path)
+	if path == "" || filepath.IsAbs(path) {
+		return path
+	}
+	abs, err := filepath.Abs(filepath.Join(base, path))
+	if err != nil {
+		return filepath.Join(base, path)
+	}
+	return abs
+}

@@ -1,80 +1,61 @@
-// Package control 实现外部运维操作（start/stop/status/restart）：
-// 通过状态文件与控制文件与运行中的控制器实例协作，控制器未运行时执行幂等清理。
 package control
 
 import (
+	"context"
 	"fmt"
 	"io"
-	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/gofrs/flock"
+	gopsprocess "github.com/shirou/gopsutil/v4/process"
 
 	"procctl/internal/app"
+	"procctl/internal/localrpc"
 	"procctl/internal/platform"
 	"procctl/model"
 	"procctl/process"
 )
 
 const (
-	// startWaitTimeout 启动操作等待控制器就绪的超时；stopWaitTimeout 停止操作等待控制器退出的超时。
 	startWaitTimeout = 60 * time.Second
 	stopWaitTimeout  = 120 * time.Second
 )
 
-// writeControlCommand 原子写入控制命令（临时文件 + 重命名，避免读到半截内容）。
-func writeControlCommand(dir, command string) error {
-	target := filepath.Join(dir, app.ControlFileName)
-	tmp := target + ".tmp"
-	if err := os.WriteFile(tmp, []byte(command+"\n"), 0644); err != nil {
-		return err
-	}
-	return os.Rename(tmp, target)
-}
-
-// printStatusTable 以易读格式输出状态快照。
-func printStatusTable(st *app.ControllerStatus) {
-	fmt.Printf("控制器: PID %d, 阶段: %s, 状态更新时间: %s\n",
-		st.ControllerPid, st.State, st.UpdatedAt.Format("2006-01-02 15:04:05"))
+func printStatusTable(st *localrpc.StatusPayload) {
+	fmt.Printf("控制器: PID %d, 阶段: %s, 更新时间: %s, schema=%d\n",
+		st.ControllerPID, st.State, st.UpdatedAt.Format(time.RFC3339), st.SchemaVersion)
 	fmt.Printf("配置文件: %s\n", st.ConfigFile)
-	fmt.Println("进程列表:")
-	for _, e := range st.Processes {
-		fmt.Printf("  %-24s %-10s pid=%-8d 重启次数=%-4d 启动时间=%s\n",
-			e.Name, e.Status, e.Pid, e.RestartCount, orDash(e.StartTime))
+	for _, snapshot := range st.Processes {
+		fmt.Printf("  %-24s %-18s desired=%-4s health=%-10s pid=%-8d generation=%-4d restarts=%-4d",
+			snapshot.Name, snapshot.Phase, snapshot.DesiredState, snapshot.Health,
+			snapshot.PID, snapshot.Generation, snapshot.RestartCount)
+		if snapshot.LastError != "" {
+			fmt.Printf(" error=%q", snapshot.LastError)
+		}
+		fmt.Println()
 	}
 }
 
-func orDash(s string) string {
-	if s == "" {
-		return "-"
-	}
-	return s
+func rpcCall(dir, method, name string, timeout time.Duration) (localrpc.Response, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	return localrpc.Call(ctx, dir, localrpc.Request{Method: method, Name: name})
 }
 
-// RunStartOperation 以后台守护进程方式启动控制器，并等待其就绪。
 func RunStartOperation(configFile, dir string) int {
-	if st := app.ReadControllerStatus(dir); st.IsFresh() && model.IsPidAlive(st.ControllerPid) {
-		fmt.Printf("控制器已在运行（PID: %d），无需重复启动\n", st.ControllerPid)
-		printStatusTable(st)
+	if response, err := rpcCall(dir, "status", "", 2*time.Second); err == nil && response.OK && response.Status != nil {
+		fmt.Println("控制器已在运行")
+		printStatusTable(response.Status)
 		return 0
 	}
-
 	self, err := os.Executable()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "错误：无法定位当前可执行文件:", err)
 		return 1
 	}
-
-	// 守护进程以脱离终端方式运行，stdout/stderr 直接丢弃：
-	// 日志已由 slog 同时写入控制台（前台模式）与滚动文件 logs/procctl.log，
-	// 主流程 panic 由 recoverPanic 兜底记入日志，不再需要额外的控制台日志文件。
-	logDir := os.Getenv("loggingDir")
-	if logDir == "" {
-		logDir = "logs"
-	}
-
 	cmd := platform.NewDetachedCommand(self, configFile, "--daemon")
 	cmd.Stdout = io.Discard
 	cmd.Stderr = io.Discard
@@ -82,93 +63,98 @@ func RunStartOperation(configFile, dir string) int {
 		fmt.Fprintln(os.Stderr, "错误：启动控制器失败:", err)
 		return 1
 	}
-	daemonPid := cmd.Process.Pid
-	fmt.Printf("正在启动进程控制器（PID: %d），等待就绪...\n", daemonPid)
-
+	daemonPID := cmd.Process.Pid
+	fmt.Printf("正在启动进程控制器（PID: %d）...\n", daemonPID)
 	deadline := time.Now().Add(startWaitTimeout)
+	var last *localrpc.StatusPayload
 	for time.Now().Before(deadline) {
-		if !model.IsPidAlive(daemonPid) {
-			fmt.Fprintf(os.Stderr, "错误：控制器进程已退出（配置错误或端口冲突等），请查看日志: %s\n",
-				filepath.Join(logDir, "procctl.log"))
+		if !model.IsPidAlive(daemonPID) {
+			fmt.Fprintln(os.Stderr, "错误：控制器进程已退出，请查看日志")
 			return 1
 		}
-		if st := app.ReadControllerStatus(dir); st.IsFresh() && st.ControllerPid == daemonPid && st.State != "STARTING" {
-			fmt.Println("进程控制器已启动")
-			printStatusTable(st)
-			return 0
+		response, err := rpcCall(dir, "status", "", time.Second)
+		if err == nil && response.OK && response.Status != nil {
+			last = response.Status
+			if last.State != "STARTING" {
+				fmt.Println("进程控制器已启动")
+				printStatusTable(last)
+				return 0
+			}
 		}
-		time.Sleep(500 * time.Millisecond)
+		time.Sleep(250 * time.Millisecond)
 	}
-	// 控制器已在运行但进程仍在启动中（如等待依赖健康检查），不视为失败
-	if st := app.ReadControllerStatus(dir); st.IsFresh() && model.IsPidAlive(daemonPid) {
-		fmt.Println("进程控制器已启动，进程仍在启动中（如等待依赖的健康检查），可稍后用 status 查看")
-		printStatusTable(st)
+	if last != nil {
+		fmt.Println("控制器已启动，部分进程仍在等待依赖或健康检查")
+		printStatusTable(last)
 		return 0
 	}
-	fmt.Fprintln(os.Stderr, "错误：等待控制器就绪超时，请查看日志: "+filepath.Join(logDir, "procctl.log"))
+	fmt.Fprintln(os.Stderr, "错误：等待控制器 RPC 就绪超时")
 	return 1
 }
 
-// RunStopOperation 请求守护进程优雅退出并等待；超时后可用 --force 强制结束。
 func RunStopOperation(configFile, dir string, force bool) int {
-	st := app.ReadControllerStatus(dir)
-	if !st.IsFresh() || !model.IsPidAlive(st.ControllerPid) {
-		// 控制器不在运行：直接清理可能残留的孤儿进程，
-		// 保证 stop 执行完后“没有任何受管进程在跑”（幂等终态）
-		fmt.Println("进程控制器未在运行，清理可能残留的进程...")
+	statusResponse, statusErr := rpcCall(dir, "status", "", 2*time.Second)
+	if statusErr != nil || !statusResponse.OK || statusResponse.Status == nil {
+		fmt.Println("控制器未运行，清理可能残留的进程...")
 		return runCleanupLocked(configFile, dir)
 	}
-
-	fmt.Printf("正在请求进程控制器优雅关闭（PID: %d），等待所有进程停止...\n", st.ControllerPid)
-	if err := writeControlCommand(dir, "shutdown"); err != nil {
-		fmt.Fprintln(os.Stderr, "错误：写入控制命令失败:", err)
-		return 1
-	}
-
-	controllerPid := st.ControllerPid
-	deadline := time.Now().Add(stopWaitTimeout)
-	for time.Now().Before(deadline) {
-		if !model.IsPidAlive(controllerPid) {
-			fmt.Println("进程控制器已退出，所有受管进程已停止")
-			return 0
+	pid := statusResponse.Status.ControllerPID
+	response, err := rpcCall(dir, "shutdown", "", 5*time.Second)
+	shutdownRequested := err == nil && response.OK
+	if !shutdownRequested {
+		if !force {
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "错误：请求关闭失败:", err)
+			} else {
+				fmt.Fprintln(os.Stderr, "错误：请求关闭失败:", response.Error)
+			}
+			return 1
 		}
-		time.Sleep(500 * time.Millisecond)
+		fmt.Fprintln(os.Stderr, "关闭请求失败，改为强制终止")
+	} else {
+		deadline := time.Now().Add(stopWaitTimeout)
+		for time.Now().Before(deadline) {
+			if !model.IsPidAlive(pid) {
+				fmt.Println("控制器及受管进程已停止")
+				return 0
+			}
+			time.Sleep(500 * time.Millisecond)
+		}
+		if !force {
+			fmt.Fprintln(os.Stderr, "错误：等待控制器退出超时，可使用 --force")
+			return 1
+		}
 	}
-
-	if !force {
-		fmt.Fprintln(os.Stderr, "错误：等待控制器退出超时，可用 stop --force 强制结束并清理")
+	if !sameExecutable(pid) {
+		fmt.Fprintln(os.Stderr, "错误：控制器 PID 身份校验失败，拒绝强制终止")
 		return 1
 	}
-
-	slog.Warn("等待控制器退出超时，强制结束控制器进程", "pid", controllerPid)
-	if p, err := os.FindProcess(controllerPid); err == nil {
-		_ = p.Kill()
+	if target, err := os.FindProcess(pid); err == nil {
+		_ = target.Kill()
 	}
-	forceDeadline := time.Now().Add(5 * time.Second)
-	for model.IsPidAlive(controllerPid) && time.Now().Before(forceDeadline) {
+	for deadline := time.Now().Add(5 * time.Second); model.IsPidAlive(pid) && time.Now().Before(deadline); {
 		time.Sleep(100 * time.Millisecond)
 	}
-
-	// 强制结束后兜底清理可能残留的受管进程
-	fmt.Println("执行兜底清理检查...")
 	return runCleanupLocked(configFile, dir)
 }
 
-// RunStatusOperation 输出当前状态快照。
 func RunStatusOperation(dir string) int {
-	st := app.ReadControllerStatus(dir)
-	if st == nil {
-		fmt.Println("进程控制器未运行（无状态文件）")
+	response, err := rpcCall(dir, "status", "", 3*time.Second)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "进程控制器未运行或 RPC 不可用:", err)
+		if legacy := app.ReadControllerStatus(dir); legacy != nil {
+			fmt.Printf("最后监控快照: state=%s updatedAt=%s\n", legacy.State, legacy.UpdatedAt.Format(time.RFC3339))
+		}
 		return 1
 	}
-	printStatusTable(st)
-	if !st.IsFresh() || !model.IsPidAlive(st.ControllerPid) {
-		fmt.Println("注意：状态信息已过期，控制器可能未在运行")
+	if !response.OK || response.Status == nil {
+		fmt.Fprintln(os.Stderr, "状态查询失败:", response.Error)
+		return 1
 	}
+	printStatusTable(response.Status)
 	return 0
 }
 
-// RunRestartOperation 先停止再启动控制器。
 func RunRestartOperation(configFile, dir string, force bool) int {
 	if code := RunStopOperation(configFile, dir, force); code != 0 {
 		return code
@@ -176,33 +162,38 @@ func RunRestartOperation(configFile, dir string, force bool) int {
 	return RunStartOperation(configFile, dir)
 }
 
-// runCleanupLocked 持有实例锁执行独立清理。
-// 与控制器共用同一把锁：控制器存活时拒绝清理，防止误杀正在管理的进程。
 func runCleanupLocked(configFile, dir string) int {
 	lock := flock.New(filepath.Join(dir, app.LockFileName))
 	locked, err := lock.TryLock()
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "错误：获取进程锁失败:", err)
-		return 1
-	}
-	if !locked {
-		fmt.Fprintln(os.Stderr, "进程控制器正在运行，拒绝执行清理（请先 stop）")
+	if err != nil || !locked {
+		fmt.Fprintln(os.Stderr, "错误：控制器仍在运行或无法获取实例锁")
 		return 1
 	}
 	defer func() { _ = lock.Unlock() }()
-
 	cfg, err := app.LoadConfig(configFile)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "错误：加载配置失败，无法清理:", err)
 		return 1
 	}
-
 	registry := process.NewPidRegistry(filepath.Join(dir, app.PidRegistryFileName))
-	pm := process.NewProcessManager()
-	pm.SetPidRegistry(registry)
-	pm.Initialize(cfg.Processes)
-
-	cleaner := process.NewProcessCleaner(registry)
-	cleaner.CleanupOrphanedProcesses(pm)
+	process.NewProcessCleaner(registry).CleanupSpecs(cfg.Specs)
 	return 0
+}
+
+func sameExecutable(pid int) bool {
+	proc, err := gopsprocess.NewProcess(int32(pid))
+	if err != nil {
+		return false
+	}
+	target, err := proc.Exe()
+	if err != nil {
+		return false
+	}
+	self, err := os.Executable()
+	if err != nil {
+		return false
+	}
+	targetAbs, _ := filepath.Abs(target)
+	selfAbs, _ := filepath.Abs(self)
+	return strings.EqualFold(filepath.Clean(targetAbs), filepath.Clean(selfAbs))
 }

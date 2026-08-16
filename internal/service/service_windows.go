@@ -35,6 +35,10 @@ func (h *procctlServiceHandler) Execute(args []string, r <-chan svc.ChangeReques
 
 	for {
 		select {
+		case <-h.rt.ShutdownRequests():
+			statuses <- svc.Status{State: svc.StopPending}
+			h.rt.DoShutdown()
+			return false, 0
 		case c := <-r:
 			switch c.Cmd {
 			case svc.Interrogate:
@@ -82,6 +86,11 @@ func RunService(configFile, workdir string) int {
 	rt, err := app.NewControllerRuntime(configFile, dataDir)
 	if err != nil {
 		slog.Error("启动控制器服务失败", "err", err)
+		return 1
+	}
+	defer rt.DoShutdown()
+	if err := rt.StartRPC(dataDir); err != nil {
+		slog.Error("启动本机 RPC 服务失败", "err", err)
 		return 1
 	}
 

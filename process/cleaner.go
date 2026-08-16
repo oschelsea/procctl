@@ -1,8 +1,14 @@
 package process
 
 import (
+	"context"
 	"fmt"
 	"log/slog"
+	"net"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -21,93 +27,174 @@ type ProcessCleaner struct {
 	registry *PidRegistry
 }
 
-// NewProcessCleaner 创建进程清理服务。registry 可为 nil。
-func NewProcessCleaner(registry *PidRegistry) *ProcessCleaner {
-	return &ProcessCleaner{registry: registry}
-}
-
-// CleanupOrphanedProcesses 清理所有未正常关闭的进程。
-func (c *ProcessCleaner) CleanupOrphanedProcesses(pm *ProcessManager) {
+// CleanupSpecs 按不可变运行时配置清理旧控制器遗留的进程。
+func (c *ProcessCleaner) CleanupSpecs(specs []config.ProcessSpec) {
 	slog.Info("开始检查并清理上次未正常关闭的进程")
-
 	var wg sync.WaitGroup
-	for _, p := range pm.GetAllProcesses() {
-		cfg := p.Config()
-		if !cfg.IsEnabled() {
+	for _, input := range specs {
+		spec := input.Clone()
+		if !spec.Enabled {
 			continue
 		}
 		wg.Add(1)
-		go func(cfg *config.ProcessConfig) {
+		go func(spec config.ProcessSpec) {
 			defer wg.Done()
-			c.cleanupOne(cfg, pm)
-		}(cfg)
+			c.cleanupSpec(spec)
+		}(spec)
 	}
 	wg.Wait()
 	slog.Info("进程清理检查完成")
 }
 
-func (c *ProcessCleaner) cleanupOne(cfg *config.ProcessConfig, pm *ProcessManager) {
-	// 若配置了优雅关闭命令，先尝试执行，并等待一段时间让目标进程退出
-	if strings.TrimSpace(cfg.ShutdownCommand) != "" {
-		pm.TryGracefulShutdown(cfg)
-		gracefulWait := time.Duration(cfg.GetShutdownTimeout()) * time.Millisecond
-		if gracefulWait <= 0 {
-			gracefulWait = 3 * time.Second
-		}
-		time.Sleep(gracefulWait)
-	}
-
-	pidSources := map[int]string{}
-
-	// 1. PID 注册表：本控制器启动过的进程，精确定位
-	if rec, ok := c.registry.Get(cfg.Name); ok && rec.Pid > 0 {
-		if model.IsPidAlive(rec.Pid) && c.verifyRegisteredProcess(rec) {
-			pidSources[rec.Pid] = "PID注册表"
+func (c *ProcessCleaner) cleanupSpec(spec config.ProcessSpec) {
+	pids := map[int]string{}
+	if rec, ok := c.registry.Get(spec.Name); ok && rec.Pid > 0 {
+		if model.IsPidAlive(rec.Pid) && c.verifyRegisteredProcessSpec(rec, spec) {
+			pids[rec.Pid] = "PID注册表"
 		} else {
-			slog.Debug(fmt.Sprintf("注册表中的进程记录已失效，移除: %s, PID: %d", cfg.Name, rec.Pid))
-			c.registry.Remove(cfg.Name)
+			c.registry.Remove(spec.Name)
 		}
 	}
-
-	// 2. 命令行关键字：用户显式配置的兜底匹配
-	for _, pid := range c.findProcessesByCommandLineKeywords(cfg) {
-		if _, ok := pidSources[pid]; !ok {
-			pidSources[pid] = "命令行关键字"
+	for _, pid := range c.findProcessesByKeywords(spec.Cleanup.CommandLineKeywords) {
+		if _, exists := pids[pid]; !exists {
+			pids[pid] = "命令行关键字"
 		}
 	}
-
-	// 3. 健康检查端口：默认仅告警不杀（避免误杀占用端口的无关程序）；
-	// 显式配置 cleanupByPort: true 的进程恢复按端口匹配清理，
-	// 用于清理非本控制器启动的进程。
-	if cfg.HealthCheckPort > 0 {
-		for _, pid := range c.findProcessesByPort(cfg.HealthCheckPort) {
-			if pid <= 0 {
-				continue
-			}
-			if _, ok := pidSources[pid]; ok {
-				continue
-			}
-			if cfg.IsCleanupByPort() {
-				pidSources[pid] = "健康检查端口"
-			} else {
-				slog.Warn(fmt.Sprintf("端口 %d 上有监听进程 (PID: %d)，但不在本控制器的启动记录中，为避免误杀已跳过",
-					cfg.HealthCheckPort, pid))
+	if _, portText, err := net.SplitHostPort(spec.Health.Address); err == nil {
+		if port, parseErr := strconv.Atoi(portText); parseErr == nil && port > 0 {
+			for _, pid := range c.findProcessesByPort(port) {
+				if _, exists := pids[pid]; exists {
+					continue
+				}
+				if spec.Cleanup.ByPort {
+					pids[pid] = "健康检查端口"
+				} else {
+					slog.Warn("端口上存在未知监听进程，为避免误杀已跳过", "name", spec.Name, "port", port, "pid", pid)
+				}
 			}
 		}
 	}
+	if len(pids) > 0 && spec.Shutdown.Command != "" {
+		ctx, cancel := context.WithTimeout(context.Background(), spec.Shutdown.Timeout)
+		cmd := exec.CommandContext(ctx, spec.Shutdown.Command, spec.Shutdown.Args...)
+		cmd.Dir = spec.Exec.WorkingDir
+		cmd.Env = mergeEnvironment(spec.Exec.Environment)
+		_ = cmd.Run()
+		cancel()
+	}
+	for pid, source := range pids {
+		slog.Info("发现遗留进程", "name", spec.Name, "pid", pid, "source", source)
+		c.shutdownProcess(pid, spec.Shutdown.Timeout, source == "PID注册表")
+		if source == "PID注册表" && !model.IsPidAlive(pid) {
+			c.registry.Remove(spec.Name)
+		}
+	}
+}
 
-	for pid, source := range pidSources {
-		if pm.IsManagedRunning(cfg.Name, pid) {
-			slog.Info(fmt.Sprintf("PID %d 是当前正在管理的进程，跳过清理: %s", pid, cfg.Name))
+func (c *ProcessCleaner) verifyRegisteredProcessSpec(rec PidRecord, spec config.ProcessSpec) bool {
+	if !c.verifyRegisteredProcess(rec) {
+		return false
+	}
+	if rec.CommandFingerprint == "" {
+		return c.verifyProcessCommand(rec.Pid, spec)
+	}
+	return rec.CommandFingerprint == launchFingerprint(spec) && c.verifyProcessCommand(rec.Pid, spec)
+}
+
+func (c *ProcessCleaner) verifyProcessCommand(pid int, spec config.ProcessSpec) bool {
+	proc, err := gopsprocess.NewProcess(int32(pid))
+	if err != nil {
+		return false
+	}
+	actualExecutable, err := proc.Exe()
+	if err != nil || actualExecutable == "" {
+		slog.Warn("无法验证注册进程的可执行文件，为避免误杀已跳过", "name", spec.Name, "pid", pid, "err", err)
+		return false
+	}
+	command := buildSpecCommand(spec)
+	if len(command) == 0 || !sameProcessExecutable(actualExecutable, command[0]) {
+		return false
+	}
+	actualArgs, err := proc.CmdlineSlice()
+	if err != nil || len(actualArgs) == 0 {
+		slog.Warn("无法验证注册进程的命令行，为避免误杀已跳过", "name", spec.Name, "pid", pid, "err", err)
+		return false
+	}
+	position := 1
+	for _, expected := range command[1:] {
+		matched := false
+		for position < len(actualArgs) {
+			if normalizeCommandArg(actualArgs[position]) == normalizeCommandArg(expected) {
+				matched = true
+				position++
+				break
+			}
+			position++
+		}
+		if !matched {
+			return false
+		}
+	}
+	return true
+}
+
+func sameProcessExecutable(actual, expected string) bool {
+	if resolved, err := exec.LookPath(expected); err == nil {
+		expected = resolved
+	}
+	actual = canonicalExecutablePath(actual)
+	expected = canonicalExecutablePath(expected)
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(actual, expected)
+	}
+	return actual == expected
+}
+
+func canonicalExecutablePath(path string) string {
+	if absolute, err := filepath.Abs(path); err == nil {
+		path = absolute
+	}
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		path = resolved
+	}
+	return filepath.Clean(path)
+}
+
+func normalizeCommandArg(arg string) string {
+	return strings.Trim(strings.TrimSpace(arg), "\"'")
+}
+
+func (c *ProcessCleaner) findProcessesByKeywords(keywords []string) []int {
+	if len(keywords) == 0 {
+		return nil
+	}
+	var pids []int
+	procs, err := gopsprocess.Processes()
+	if err != nil {
+		return nil
+	}
+	for _, proc := range procs {
+		cmdline, err := proc.Cmdline()
+		if err != nil || cmdline == "" {
 			continue
 		}
-		slog.Info(fmt.Sprintf("发现遗留进程，PID: %d, 名称: %s, 来源: %s", pid, cfg.Name, source))
-		// 注册表来源的进程由本控制器启动（记录的是直接子进程，可能是 cmd /c 等包装器），按整棵进程树终止
-		c.shutdownProcess(pid, cfg, source == "PID注册表")
-		if source == "PID注册表" && !model.IsPidAlive(pid) {
-			c.registry.Remove(cfg.Name)
+		matched := true
+		for _, keyword := range keywords {
+			if !strings.Contains(cmdline, keyword) {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			pids = append(pids, int(proc.Pid))
 		}
 	}
+	return pids
+}
+
+// NewProcessCleaner 创建进程清理服务。registry 可为 nil。
+func NewProcessCleaner(registry *PidRegistry) *ProcessCleaner {
+	return &ProcessCleaner{registry: registry}
 }
 
 // verifyRegisteredProcess 通过进程创建时间校验注册表记录，防止 PID 复用导致误杀。
@@ -118,46 +205,14 @@ func (c *ProcessCleaner) verifyRegisteredProcess(rec PidRecord) bool {
 	}
 	createTime, err := proc.CreateTime()
 	if err != nil || createTime <= 0 {
-		// 无法获取创建时间时信任注册表
-		return true
+		slog.Warn("无法验证 PID 注册记录的进程创建时间，为避免 PID 复用误杀已跳过", "pid", rec.Pid, "err", err)
+		return false
 	}
 	delta := rec.StartedAt.UnixMilli() - createTime
 	if delta < 0 {
 		delta = -delta
 	}
 	return delta < 5000
-}
-
-// findProcessesByCommandLineKeywords 通过命令行关键字查找进程 PID。
-func (c *ProcessCleaner) findProcessesByCommandLineKeywords(cfg *config.ProcessConfig) []int {
-	keywords := cfg.FindProcessCommandLineKeywords
-	if len(keywords) == 0 {
-		return nil
-	}
-
-	var pids []int
-	procs, err := gopsprocess.Processes()
-	if err != nil {
-		slog.Error("查找进程时发生错误", "err", err)
-		return pids
-	}
-	for _, proc := range procs {
-		cmdline, err := proc.Cmdline()
-		if err != nil || cmdline == "" {
-			continue
-		}
-		match := true
-		for _, kw := range keywords {
-			if !strings.Contains(cmdline, kw) {
-				match = false
-				break
-			}
-		}
-		if match {
-			pids = append(pids, int(proc.Pid))
-		}
-	}
-	return pids
 }
 
 // findProcessesByPort 通过端口查找进程 PID（使用 gopsutil 直接获取连接映射）。
@@ -178,7 +233,7 @@ func (c *ProcessCleaner) findProcessesByPort(port int) []int {
 
 // shutdownProcess 关闭进程（先优雅关闭，失败则强制关闭）。
 // treeKill 为 true 时按整棵进程树终止（用于注册表来源、可能是包装器进程的 PID）。
-func (c *ProcessCleaner) shutdownProcess(pid int, cfg *config.ProcessConfig, treeKill bool) {
+func (c *ProcessCleaner) shutdownProcess(pid int, gracefulTimeout time.Duration, treeKill bool) {
 	if !model.IsPidAlive(pid) && !treeKill {
 		slog.Debug(fmt.Sprintf("进程不存在，PID: %d", pid))
 		return
@@ -200,12 +255,11 @@ func (c *ProcessCleaner) shutdownProcess(pid int, cfg *config.ProcessConfig, tre
 
 	// 关键字来源的进程不一定由本控制器启动，只终止单个进程本身，
 	// 不连带其子进程，避免影响无关进程树。
-	gracefulTimeout := 5 * time.Second
-	if cfg != nil && cfg.GetShutdownTimeout() > 0 {
-		gracefulTimeout = time.Duration(cfg.GetShutdownTimeout()) * time.Millisecond
-		if gracefulTimeout < time.Second {
-			gracefulTimeout = time.Second
-		}
+	if gracefulTimeout <= 0 {
+		gracefulTimeout = 5 * time.Second
+	}
+	if gracefulTimeout < time.Second {
+		gracefulTimeout = time.Second
 	}
 
 	if killProcessGracefully(pid) {

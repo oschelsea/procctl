@@ -1,8 +1,9 @@
 // Package app 提供进程控制器运行期逻辑：实例锁、受管进程编排、状态持久化、
-// 控制文件监听与优雅关闭，供 main 入口与开机自启服务复用。
+// 本机 RPC 与优雅关闭，供 main 入口与开机自启服务复用。
 package app
 
 import (
+	"context"
 	"fmt"
 	"log/slog"
 	"os"
@@ -18,7 +19,7 @@ import (
 
 	"procctl/cli"
 	"procctl/config"
-	"procctl/model"
+	"procctl/internal/localrpc"
 	"procctl/process"
 )
 
@@ -29,8 +30,6 @@ const (
 	PidRegistryFileName = "pids.json"
 	// StatusFileName 数据目录中的状态文件名。
 	StatusFileName = "status.json"
-	// ControlFileName 数据目录中的控制命令文件名。
-	ControlFileName = "control"
 )
 
 // RunController 以交互模式或前台守护模式运行控制器（持有实例锁）。
@@ -54,19 +53,24 @@ func RunController(configFile string, daemonMode bool, dir string) {
 
 // ControllerRuntime 控制器运行期资源与优雅关闭逻辑。
 type ControllerRuntime struct {
-	pm            *process.ProcessManager
-	sw            *StatusWriter
-	autoRestarter *process.AutoRestarter
+	controller *process.Controller
+	sw         *StatusWriter
+	rpcMu      sync.Mutex
+	rpcServer  *localrpc.Server
+	shutdownCh chan string
 
 	startOnce    sync.Once
+	startBegan   chan struct{}
 	startDone    chan struct{}
+	startCtx     context.Context
+	cancelStart  context.CancelFunc
 	shutdownOnce sync.Once
 
 	// reportStopCh 用于停止状态报告协程
 	reportStopCh chan struct{}
 }
 
-// NewControllerRuntime 加载配置、初始化管理器、状态文件、清理器与自动重启服务。
+// NewControllerRuntime 加载配置并初始化 Controller、状态文件与遗留进程清理器。
 func NewControllerRuntime(configFile, dir string) (*ControllerRuntime, error) {
 	cfg, err := LoadConfig(configFile)
 	if err != nil {
@@ -74,24 +78,25 @@ func NewControllerRuntime(configFile, dir string) (*ControllerRuntime, error) {
 	}
 
 	registry := process.NewPidRegistry(filepath.Join(dir, PidRegistryFileName))
-	pm := process.NewProcessManager()
-	pm.SetPidRegistry(registry)
-	pm.Initialize(cfg.Processes)
-
-	sw := NewStatusWriter(pm, filepath.Join(dir, StatusFileName), configFile)
+	cleaner := process.NewProcessCleaner(registry)
+	cleaner.CleanupSpecs(cfg.Specs)
+	controller, err := process.NewController(cfg.Specs, registry)
+	if err != nil {
+		return nil, err
+	}
+	startCtx, cancelStart := context.WithCancel(context.Background())
+	sw := NewStatusWriter(controller, filepath.Join(dir, StatusFileName), configFile)
 	sw.Start()
 
-	cleaner := process.NewProcessCleaner(registry)
-	cleaner.CleanupOrphanedProcesses(pm)
-
-	autoRestarter := process.NewAutoRestarter(pm)
-
 	rt := &ControllerRuntime{
-		pm:            pm,
-		sw:            sw,
-		autoRestarter: autoRestarter,
-		startDone:     make(chan struct{}),
-		reportStopCh:  make(chan struct{}),
+		controller:   controller,
+		sw:           sw,
+		startBegan:   make(chan struct{}),
+		startDone:    make(chan struct{}),
+		startCtx:     startCtx,
+		cancelStart:  cancelStart,
+		reportStopCh: make(chan struct{}),
+		shutdownCh:   make(chan string, 2),
 	}
 	return rt, nil
 }
@@ -99,37 +104,57 @@ func NewControllerRuntime(configFile, dir string) (*ControllerRuntime, error) {
 // StartProcesses 启动全部受管进程并进入运行阶段（幂等）。
 func (rt *ControllerRuntime) StartProcesses() {
 	rt.startOnce.Do(func() {
-		rt.pm.StartAll()
+		close(rt.startBegan)
+		defer close(rt.startDone)
+		results := rt.controller.StartAll(rt.startCtx)
+		for _, result := range results {
+			if result.Err != nil {
+				slog.Error("启动进程失败", "name", result.Name, "err", result.Err)
+			}
+		}
+		if rt.startCtx.Err() != nil {
+			return
+		}
 		rt.sw.SetState("RUNNING")
-		rt.autoRestarter.Start()
 		go func() {
 			defer recoverPanic("状态报告")
-			reportStatusLoop(rt.pm, rt.reportStopCh)
+			reportStatusLoop(rt.controller, rt.reportStopCh)
 		}()
-		close(rt.startDone)
 	})
 }
 
-// DoShutdown 执行优雅关闭（信号、控制文件与服务停止共用，保证只执行一次）。
+// DoShutdown 执行优雅关闭（信号、RPC 与服务停止共用，保证只执行一次）。
 func (rt *ControllerRuntime) DoShutdown() {
 	rt.shutdownOnce.Do(func() {
-		// 服务模式下启动在独立 goroutine 中执行；等待启动完成可避免 stop 与仍在进行的启动竞态
+		rt.controller.BeginShutdown()
+		rt.cancelStart()
 		select {
-		case <-rt.startDone:
-		case <-time.After(30 * time.Second):
-			slog.Warn("等待进程启动完成超时，继续执行关闭")
+		case <-rt.startBegan:
+			select {
+			case <-rt.startDone:
+			case <-time.After(5 * time.Second):
+				slog.Warn("启动编排取消响应超时，关闭流程将继续等待 Controller 串行化")
+			}
+		default:
 		}
-		// 停止状态报告协程
 		close(rt.reportStopCh)
 		rt.sw.SetState("STOPPING")
-		rt.autoRestarter.Stop()
-		rt.pm.Stop()
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		if err := rt.stopRPC(ctx); err != nil {
+			slog.Warn("停止本机 RPC 服务失败", "err", err)
+		}
+		for _, result := range rt.controller.Shutdown(ctx) {
+			if result.Err != nil {
+				slog.Error("关闭进程失败", "name", result.Name, "err", result.Err)
+			}
+		}
 		rt.sw.WriteFinal()
 		CloseLogWriter()
 	})
 }
 
-// start 组装信号处理、控制文件监听与交互式 Shell 的运行流程。
+// start 组装信号处理、本机 RPC 与交互式 Shell 的运行流程。
 func start(configFile string, daemonMode bool, dir string) {
 	defer recoverPanic("控制器主流程")
 
@@ -139,8 +164,6 @@ func start(configFile string, daemonMode bool, dir string) {
 		fmt.Fprintf(os.Stderr, "错误：启动进程控制器失败: %v\n", err)
 		os.Exit(1)
 	}
-
-	shutdownCh := make(chan string, 2)
 
 	// 信号处理：第一个信号触发优雅退出；再次收到信号则强制退出
 	sigCh := make(chan os.Signal, 2)
@@ -156,28 +179,32 @@ func start(configFile string, daemonMode bool, dir string) {
 			os.Exit(1)
 		}()
 		if daemonMode {
-			shutdownCh <- "信号"
+			rt.RequestShutdown("信号")
 			return
 		}
 		rt.DoShutdown()
 		os.Exit(0)
 	}()
 
+	if daemonMode {
+		if err := rt.StartRPC(dir); err != nil {
+			slog.Error("启动本机 RPC 服务失败", "err", err)
+			rt.DoShutdown()
+			return
+		}
+	}
+
 	rt.StartProcesses()
 
 	if daemonMode {
-		go func() {
-			defer recoverPanic("控制文件监听")
-			controlLoop(filepath.Join(dir, ControlFileName), rt.pm, rt.autoRestarter, rt.sw, shutdownCh)
-		}()
 		slog.Info("进程控制器已在守护进程模式下启动")
-		reason := <-shutdownCh
+		reason := <-rt.ShutdownRequests()
 		slog.Info(fmt.Sprintf("开始优雅关闭（触发: %s）", reason))
 		rt.DoShutdown()
 		return
 	}
 
-	shell := cli.NewShell(rt.pm)
+	shell := cli.NewShell(rt.controller)
 	shell.Run()
 	rt.DoShutdown()
 }
@@ -201,13 +228,13 @@ func recoverPanic(scope string) {
 
 // reportStatusLoop 启动 60 秒后输出首次状态报告，之后每 10 分钟输出一次。
 // 收到 stopCh 信号后退出。
-func reportStatusLoop(pm *process.ProcessManager, stopCh <-chan struct{}) {
+func reportStatusLoop(controller *process.Controller, stopCh <-chan struct{}) {
 	select {
 	case <-stopCh:
 		return
 	case <-time.After(60 * time.Second):
 	}
-	reportStatus(pm)
+	reportStatus(controller)
 	ticker := time.NewTicker(10 * time.Minute)
 	defer ticker.Stop()
 	for {
@@ -215,33 +242,33 @@ func reportStatusLoop(pm *process.ProcessManager, stopCh <-chan struct{}) {
 		case <-stopCh:
 			return
 		case <-ticker.C:
-			reportStatus(pm)
+			reportStatus(controller)
 		}
 	}
 }
 
-func reportStatus(pm *process.ProcessManager) {
-	total, running, crashed := 0, 0, 0
-	var runningNames, crashedNames []string
-	for _, p := range pm.GetAllProcesses() {
-		if !p.Config().IsEnabled() {
+func reportStatus(controller *process.Controller) {
+	total, running, failed := 0, 0, 0
+	var runningNames, failedNames []string
+	for _, snapshot := range controller.Snapshots() {
+		if !snapshot.Enabled {
 			continue
 		}
 		total++
-		switch p.GetStatus() {
-		case model.Running:
+		switch snapshot.Phase {
+		case process.PhaseRunning:
 			running++
-			runningNames = append(runningNames, p.Config().Name)
-		case model.Crashed:
-			crashed++
-			crashedNames = append(crashedNames, p.Config().Name)
+			runningNames = append(runningNames, snapshot.Name)
+		case process.PhaseFailed, process.PhaseStopFailed:
+			failed++
+			failedNames = append(failedNames, snapshot.Name)
 		}
 	}
-	slog.Info(fmt.Sprintf("状态报告 - 总进程数: %d, 运行中: %d, [%s], 已崩溃: %d, [%s]",
-		total, running, strings.Join(runningNames, ", "), crashed, strings.Join(crashedNames, ", ")))
+	slog.Info(fmt.Sprintf("状态报告 - 总进程数: %d, 运行中: %d, [%s], 失败: %d, [%s]",
+		total, running, strings.Join(runningNames, ", "), failed, strings.Join(failedNames, ", ")))
 }
 
-// DataDir 返回数据目录（用于锁文件、PID 注册表、状态文件与控制文件）。
+// DataDir 返回数据目录（用于锁文件、PID 注册表、状态文件与本机 RPC 端点）。
 func DataDir() string {
 	if v := os.Getenv("dataDir"); v != "" {
 		return v

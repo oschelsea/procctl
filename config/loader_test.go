@@ -6,34 +6,34 @@ import (
 	"testing"
 )
 
-func TestValidateDetectsCycle(t *testing.T) {
-	v := NewConfigValidator()
-	cfg := &ControllerConfig{
-		Processes: []*ProcessConfig{
-			{Name: "a", Command: "echo"},
-			{Name: "b", Command: "echo"},
-		},
-	}
-	cfg.Processes[0].Dependencies = []string{"b"}
-	cfg.Processes[1].Dependencies = []string{"a"}
-	for _, p := range cfg.Processes {
-		p.ApplyDefaults()
-	}
-	if err := v.Validate(cfg); err == nil {
+func TestLoadRejectsDependencyCycle(t *testing.T) {
+	content := `
+version: 2
+processes:
+  - name: a
+    dependencies: [b]
+    exec:
+      command: echo
+  - name: b
+    dependencies: [a]
+    exec:
+      command: echo
+`
+	if _, err := NewConfigLoader().loadConfigAt(content, t.TempDir()); err == nil {
 		t.Fatal("expected cycle detection error")
 	}
 }
 
-func TestValidateMissingDependency(t *testing.T) {
-	v := NewConfigValidator()
-	cfg := &ControllerConfig{
-		Processes: []*ProcessConfig{
-			{Name: "a", Command: "echo"},
-		},
-	}
-	cfg.Processes[0].Dependencies = []string{"nonexistent"}
-	cfg.Processes[0].ApplyDefaults()
-	if err := v.Validate(cfg); err == nil {
+func TestLoadRejectsMissingDependency(t *testing.T) {
+	content := `
+version: 2
+processes:
+  - name: a
+    dependencies: [nonexistent]
+    exec:
+      command: echo
+`
+	if _, err := NewConfigLoader().loadConfigAt(content, t.TempDir()); err == nil {
 		t.Fatal("expected missing dependency error")
 	}
 }
@@ -44,11 +44,15 @@ func TestLoadConfigWithPlaceholders(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "processes.yml")
 	content := `
+version: 2
 processes:
   - name: test
-    command: "echo"
-    args: [ "port=${MY_PORT}" ]
-    healthCheckPort: ${MY_PORT}
+    exec:
+      command: "echo"
+      args: [ "port=${MY_PORT}" ]
+    health:
+      type: tcp
+      address: 127.0.0.1:${MY_PORT}
 `
 	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
 		t.Fatal(err)
@@ -59,14 +63,14 @@ processes:
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(cfg.Processes) != 1 {
-		t.Fatalf("expected 1 process, got %d", len(cfg.Processes))
+	if len(cfg.Specs) != 1 {
+		t.Fatalf("expected 1 process, got %d", len(cfg.Specs))
 	}
-	p := cfg.Processes[0]
-	if p.HealthCheckPort != 9090 {
-		t.Fatalf("healthCheckPort = %d, want 9090", p.HealthCheckPort)
+	spec := cfg.Specs[0]
+	if spec.Health.Address != "127.0.0.1:9090" {
+		t.Fatalf("health address = %q, want 127.0.0.1:9090", spec.Health.Address)
 	}
-	if len(p.Args) != 1 || p.Args[0] != "port=9090" {
-		t.Fatalf("args = %v, want [port=9090]", p.Args)
+	if len(spec.Exec.Args) != 1 || spec.Exec.Args[0] != "port=9090" {
+		t.Fatalf("args = %v, want [port=9090]", spec.Exec.Args)
 	}
 }

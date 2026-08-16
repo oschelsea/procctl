@@ -1,64 +1,66 @@
-# 进程控制器配置文件
+# procctl 配置示例。仅支持嵌套格式，必须声明 version: 2。
+version: 2
 
 processes:
-  # 示例1：控制台服务（每 5 秒输出一次状态）
-  # 先编译示例：go build -o example/console_service.exe ./example/console_service
   - name: console-service
-    displayName: "控制台服务"
+    displayName: 控制台服务
     enabled: true
-    command: "example/console_service.exe"
-    args: [ "ConsoleService" ]
+    autoStart: true
     priority: 10
-    autoStart: true
-    autoRestart: true
-    maxRestartCount: 100
-    restartInterval: 1000
-    healthCheckPort: 0
-    redirectOutput: false
-    visibleConsole: false
-    # 可通过环境变量 CONSOLE_SERVICE_ENABLED=false 禁用此进程
+    exec:
+      command: example/console_service.exe
+      args: [ConsoleService]
+      workingDirectory: .
+      visibleConsole: false
+    restart:
+      policy: on-failure
+      maxAttempts: 100
+      initialDelay: 1s
+      maxDelay: 5m
+      multiplier: 2
+      jitter: 0.2
+      resetAfter: 1h
+    health:
+      type: disabled
+    shutdown:
+      timeout: 5s
+    output:
+      redirect: false
 
-  # 示例2：端口服务（HTTP 健康检查）
-  # 先编译示例：go build -o example/test_port_service.exe ./example/test_port_service
   - name: port-service
-    displayName: "端口服务"
+    displayName: HTTP 端口服务
     enabled: true
-    command: "example/test_port_service.exe"
-    args: [ "8080" ]
-    priority: 20
     autoStart: true
-    autoRestart: true
-    maxRestartCount: 100
-    restartInterval: 1000
-    # 健康检查配置
-    healthCheckPort: 8080
-    healthCheckPath: "/health"
-    healthCheckInterval: 10000
-    healthCheckTimeout: 5000
-    healthCheckInitialDelay: 5000
-    maxHealthCheckFailures: 6
-    # 依赖进程（确保依赖先启动成功）
-    dependencies: [ ]
-    # 输出重定向配置
-    redirectOutput: false
-    stdoutFile: ''
-    stderrFile: ''
-    redirectErrorToStdout: true
-    visibleConsole: false
-    # 优雅关闭配置（可选）
-    # shutdownCommand: "curl"
-    # shutdownArgs: [ "-X", "POST", "http://localhost:8080/shutdown" ]
-    # shutdownTimeout: 5000
-    # 清理时通过命令行关键字查找进程（可选）
-    # findProcessCommandLineKeywords: [ "test_port_service" ]
-
-  # 示例3：占位符与最新语义版本号
-  # args 支持 ${LATEST_SEMANTIC_VERSION}，自动匹配工作目录下最大版本号文件
-  # - name: app-service
-  #   command: "java"
-  #   args: [ "-jar", "app-${LATEST_SEMANTIC_VERSION}.jar" ]
-  #   workingDirectory: "./apps"
-  #   priority: 30
-  #   autoStart: true
-  #   autoRestart: true
-
+    priority: 20
+    dependencies: []
+    exec:
+      command: example/test_port_service.exe
+      args: ["8080"]
+      workingDirectory: .
+      visibleConsole: false
+    restart:
+      policy: on-failure
+      maxAttempts: 100
+      initialDelay: 1s
+      maxDelay: 5m
+      multiplier: 2
+      jitter: 0.2
+      resetAfter: 1h
+    health:
+      type: http
+      address: 127.0.0.1:8080
+      path: /health
+      initialDelay: 5s
+      interval: 10s
+      timeout: 5s
+      failureThreshold: 6
+    shutdown:
+      timeout: 5s
+      # command: curl
+      # args: [-X, POST, http://127.0.0.1:8080/shutdown]
+    output:
+      redirect: false
+      redirectErrorToStdout: true
+    cleanup:
+      # commandLineKeywords: [test_port_service]
+      byPort: false

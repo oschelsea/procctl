@@ -52,12 +52,14 @@ func killProcessTreeByPid(pid int) {
 			pid, err, strings.TrimSpace(string(out))))
 	}
 
-	time.Sleep(2 * time.Second)
-
-	// 检查是否所有进程都已退出
-	if allProcessesExited(pid, descendants) {
-		slog.Debug(fmt.Sprintf("进程树已优雅退出，pid=%d", pid))
-		return
+	// 轮询等待优雅退出，已退出的进程树无需再等固定 2 秒
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if allProcessesExited(pid, descendants) {
+			slog.Debug(fmt.Sprintf("进程树已优雅退出，pid=%d", pid))
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
 	}
 
 	// 第二步：强制终止仍存活的进程

@@ -1,44 +1,37 @@
-// Package cli 提供交互式命令行界面。
 package cli
 
 import (
 	"bufio"
+	"context"
 	"fmt"
 	"log/slog"
 	"os"
-	"sort"
 	"strings"
+	"time"
 
-	"procctl/model"
 	"procctl/process"
 )
 
-// Shell 交互式命令行。
 type Shell struct {
-	pm *process.ProcessManager
+	controller *process.Controller
 }
 
-// NewShell 创建交互式命令行。
-func NewShell(pm *process.ProcessManager) *Shell {
-	return &Shell{pm: pm}
-}
+func NewShell(controller *process.Controller) *Shell { return &Shell{controller: controller} }
 
-// Run 启动交互式命令循环。
 func (s *Shell) Run() {
 	slog.Info("进程控制器已启动，输入 'help' 查看可用命令")
 	scanner := bufio.NewScanner(os.Stdin)
 	for {
 		fmt.Print("> ")
 		if !scanner.Scan() {
-			break
+			return
 		}
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" {
 			continue
 		}
-		lower := strings.ToLower(line)
-		if lower == "exit" || lower == "quit" {
-			break
+		if strings.EqualFold(line, "exit") || strings.EqualFold(line, "quit") {
+			return
 		}
 		s.processCommand(line)
 	}
@@ -46,136 +39,75 @@ func (s *Shell) Run() {
 
 func (s *Shell) processCommand(line string) {
 	parts := strings.SplitN(line, " ", 2)
-	cmd := strings.ToLower(parts[0])
-	args := ""
+	command := strings.ToLower(parts[0])
+	name := ""
 	if len(parts) > 1 {
-		args = strings.TrimSpace(parts[1])
+		name = strings.TrimSpace(parts[1])
 	}
-
-	switch cmd {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	switch command {
 	case "help":
 		s.showHelp()
-	case "status":
-		s.showStatus(args)
+	case "status", "list":
+		s.showStatus(name)
 	case "start":
-		if args != "" {
-			s.pm.StartProcess(args)
-		} else {
-			fmt.Println("请指定要启动的进程名称")
-		}
+		s.printResult("启动", name, s.controller.StartProcess(ctx, name))
 	case "stop":
-		if args != "" {
-			s.pm.StopProcess(args)
-		} else {
-			fmt.Println("请指定要停止的进程名称")
-		}
+		s.printResult("停止", name, s.controller.StopProcess(ctx, name))
 	case "restart":
-		if args != "" {
-			s.pm.RestartProcess(args)
-		} else {
-			fmt.Println("请指定要重启的进程名称")
-		}
-	case "list":
-		s.listProcesses()
+		s.printResult("重启", name, s.controller.RestartProcess(ctx, name))
 	case "stop-all":
-		s.pm.StopAll()
-		fmt.Println("已停止所有运行中的进程")
+		for _, result := range s.controller.StopAll(ctx) {
+			s.printResult("停止", result.Name, result.Err)
+		}
 	default:
-		fmt.Println("未知命令: " + cmd + "，输入 'help' 查看可用命令")
+		fmt.Println("未知命令: " + command + "，输入 'help' 查看可用命令")
 	}
 }
 
 func (s *Shell) showHelp() {
 	fmt.Println("可用命令:")
-	fmt.Println("  help                  - 显示帮助信息")
-	fmt.Println("  status [processName]  - 显示进程状态（不指定进程名则显示所有进程）")
-	fmt.Println("  list                  - 列出所有进程")
-	fmt.Println("  start <processName>   - 启动指定进程")
-	fmt.Println("  stop <processName>    - 停止指定进程")
-	fmt.Println("  restart <processName> - 重启指定进程")
-	fmt.Println("  stop-all              - 停止所有运行中的进程")
-	fmt.Println("  exit/quit             - 退出程序")
-	fmt.Println("\n程序启动参数:")
-	fmt.Println("  procctl start [config.yml]           - 后台启动控制器并等待就绪（推荐）")
-	fmt.Println("  procctl stop [config.yml] [--force]  - 优雅停止控制器及所有受管进程")
-	fmt.Println("  procctl restart [config.yml]         - 重启控制器")
-	fmt.Println("  procctl status                       - 查看控制器与进程状态")
-	fmt.Println("  procctl [config.yml] --daemon 或 -d  - 前台守护进程模式运行（调试用）")
-	fmt.Println("  procctl --help 或 -h                 - 显示帮助信息")
-	fmt.Println("  procctl --version 或 -v              - 显示版本号")
-	fmt.Println("\n环境变量:")
-	fmt.Println("  dataDir=<dir>           - 指定数据目录，用于锁文件与 PID 注册表（默认：data）")
-	fmt.Println("  loggingDir=<dir>        - 指定日志文件目录（默认：logs）")
-	fmt.Println("  LOG_LEVEL=<level>       - 指定日志级别：debug/info/warn/error（默认：info）")
+	fmt.Println("  status [name] / list")
+	fmt.Println("  start <name>")
+	fmt.Println("  stop <name>")
+	fmt.Println("  restart <name>")
+	fmt.Println("  stop-all")
+	fmt.Println("  exit / quit")
 }
 
 func (s *Shell) showStatus(name string) {
 	if name != "" {
-		mp := s.pm.GetProcess(name)
-		if mp == nil {
+		snapshot, ok := s.controller.Snapshot(name)
+		if !ok {
 			fmt.Println("进程不存在: " + name)
 			return
 		}
-		s.printProcessStatus(mp)
+		printSnapshot(snapshot)
 		return
 	}
-	for _, mp := range s.sortedProcesses() {
-		s.printProcessStatus(mp)
-		fmt.Println()
+	for _, snapshot := range s.controller.Snapshots() {
+		printSnapshot(snapshot)
 	}
 }
 
-func (s *Shell) printProcessStatus(mp *model.ManagedProcess) {
-	cfg := mp.Config()
-	display := cfg.DisplayName
-	if display == "" {
-		display = "未设置"
+func printSnapshot(snapshot process.ProcessSnapshot) {
+	fmt.Printf("%-24s status=%-18s desired=%-4s health=%-10s pid=%-8d generation=%d restarts=%d",
+		snapshot.Name, snapshot.Phase, snapshot.DesiredState, snapshot.Health, snapshot.PID, snapshot.Generation, snapshot.RestartCount)
+	if snapshot.LastError != "" {
+		fmt.Printf(" error=%q", snapshot.LastError)
 	}
-	fmt.Println("进程名称: " + cfg.Name)
-	fmt.Println("显示名称: " + display)
-	fmt.Println("状态: " + mp.GetStatus().Text())
-	if mp.GetPid() > 0 {
-		fmt.Printf("PID: %d\n", mp.GetPid())
-	} else {
-		fmt.Println("PID: 未知")
-	}
-	if !mp.GetStartTime().IsZero() {
-		fmt.Println("启动时间: " + mp.GetStartTime().Format("2006-01-02 15:04:05"))
-	} else {
-		fmt.Println("启动时间: 未启动")
-	}
-	fmt.Printf("重启次数: %d\n", mp.GetRestartCount())
-	fmt.Println("自动启动: " + yesNo(cfg.IsAutoStart()))
-	fmt.Println("自动重启: " + yesNo(cfg.IsAutoRestart()))
+	fmt.Println()
 }
 
-func (s *Shell) listProcesses() {
-	fmt.Println("所有进程:")
-	for _, mp := range s.sortedProcesses() {
-		fmt.Printf("  %s - %d, status: %s, enabled: %v\n",
-			mp.Config().Name, mp.GetPid(), mp.GetStatus().Text(), mp.Config().IsEnabled())
+func (s *Shell) printResult(action, name string, err error) {
+	if name == "" {
+		fmt.Printf("%s失败：未指定进程名称\n", action)
+		return
 	}
-}
-
-// sortedProcesses 按优先级、名称排序返回所有进程，保证输出顺序稳定。
-func (s *Shell) sortedProcesses() []*model.ManagedProcess {
-	list := make([]*model.ManagedProcess, 0, len(s.pm.GetAllProcesses()))
-	for _, mp := range s.pm.GetAllProcesses() {
-		list = append(list, mp)
+	if err != nil {
+		fmt.Printf("%s %s 失败: %v\n", action, name, err)
+		return
 	}
-	sort.SliceStable(list, func(i, j int) bool {
-		pi, pj := list[i].Config().GetPriority(), list[j].Config().GetPriority()
-		if pi != pj {
-			return pi < pj
-		}
-		return list[i].Config().Name < list[j].Config().Name
-	})
-	return list
-}
-
-func yesNo(b bool) string {
-	if b {
-		return "是"
-	}
-	return "否"
+	fmt.Printf("%s %s 成功\n", action, name)
 }

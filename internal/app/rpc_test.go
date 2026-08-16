@@ -1,0 +1,149 @@
+package app
+
+import (
+	"context"
+	"os"
+	"sync"
+	"testing"
+	"time"
+
+	"procctl/config"
+	"procctl/internal/localrpc"
+	"procctl/process"
+)
+
+func TestRPCHelperProcess(t *testing.T) {
+	if os.Getenv("GO_APP_RPC_HELPER") != "1" {
+		return
+	}
+	time.Sleep(300 * time.Second)
+}
+
+func TestControllerRuntimeRPCConcurrentLifecycle(t *testing.T) {
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := config.ProcessSpec{
+		Name:      "rpc-process",
+		Enabled:   true,
+		AutoStart: false,
+		Exec: config.ExecSpec{
+			Command:    executable,
+			Args:       []string{"-test.run=TestRPCHelperProcess"},
+			WorkingDir: t.TempDir(),
+			Environment: map[string]string{
+				"GO_APP_RPC_HELPER": "1",
+			},
+		},
+		Restart: config.RestartSpec{
+			Policy:       config.RestartNever,
+			MaxAttempts:  0,
+			InitialDelay: time.Second,
+			MaxDelay:     time.Minute,
+			Multiplier:   2,
+		},
+		Health:   config.HealthSpec{Type: config.HealthDisabled},
+		Shutdown: config.ShutdownSpec{Timeout: 100 * time.Millisecond},
+	}
+	controller, err := process.NewController([]config.ProcessSpec{spec}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dataDir := t.TempDir()
+	statusWriter := NewStatusWriter(controller, dataDir+string(os.PathSeparator)+StatusFileName, "test.yml")
+	statusWriter.Start()
+	runtime := &ControllerRuntime{
+		controller: controller,
+		sw:         statusWriter,
+		shutdownCh: make(chan string, 2),
+	}
+	if err := runtime.StartRPC(dataDir); err != nil {
+		t.Fatal(err)
+	}
+
+	call := func(method string) localrpc.Response {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		response, err := localrpc.Call(ctx, dataDir, localrpc.Request{Method: method, Name: spec.Name})
+		if err != nil {
+			t.Fatalf("%s RPC: %v", method, err)
+		}
+		return response
+	}
+	if response := call("start"); !response.OK {
+		t.Fatalf("start response: %+v", response)
+	}
+
+	responses := make(chan localrpc.Response, 16)
+	var wg sync.WaitGroup
+	for i := 0; i < 10; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			response, callErr := localrpc.Call(ctx, dataDir, localrpc.Request{Method: "status"})
+			if callErr != nil {
+				responses <- localrpc.ErrorResponse(callErr)
+				return
+			}
+			responses <- response
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		response, callErr := localrpc.Call(ctx, dataDir, localrpc.Request{Method: "stop", Name: spec.Name})
+		if callErr != nil {
+			responses <- localrpc.ErrorResponse(callErr)
+			return
+		}
+		responses <- response
+	}()
+	wg.Wait()
+	close(responses)
+	for response := range responses {
+		if !response.OK {
+			t.Fatalf("concurrent RPC response: %+v", response)
+		}
+		if response.Status != nil && (response.Status.ControllerPID != os.Getpid() || len(response.Status.Processes) != 1) {
+			t.Fatalf("status response correlation failed: %+v", response.Status)
+		}
+	}
+
+	if response := call("shutdown"); !response.OK {
+		t.Fatalf("shutdown response: %+v", response)
+	}
+	select {
+	case reason := <-runtime.ShutdownRequests():
+		if reason != "RPC" {
+			t.Fatalf("shutdown reason = %q", reason)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("shutdown request was not delivered")
+	}
+	if response := call("start"); response.OK {
+		t.Fatalf("start was accepted after shutdown gate closed: %+v", response)
+	}
+
+	closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer closeCancel()
+	if err := runtime.stopRPC(closeCtx); err != nil {
+		t.Fatal(err)
+	}
+	probeCtx, probeCancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer probeCancel()
+	if _, err := localrpc.Call(probeCtx, dataDir, localrpc.Request{Method: "status"}); err == nil {
+		t.Fatal("RPC endpoint remained reachable after server close")
+	}
+	for _, result := range controller.Shutdown(closeCtx) {
+		if result.Err != nil {
+			t.Fatalf("controller shutdown: %v", result.Err)
+		}
+	}
+	statusWriter.WriteFinal()
+}

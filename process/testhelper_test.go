@@ -3,6 +3,7 @@ package process
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	"strconv"
 	"testing"
 	"time"
@@ -55,6 +56,23 @@ func TestHelperProcess(t *testing.T) {
 			}
 		}
 		os.Exit(exitCode)
+
+	case "spawn_child":
+		cmd := exec.Command(os.Args[0], "-test.run=TestHelperProcess")
+		cmd.Env = mergeEnvironment(map[string]string{
+			"GO_HELPER_PROCESS":  "1",
+			"GO_HELPER_ACTION":   "sleep",
+			"GO_HELPER_DURATION": "300s",
+		})
+		if err := cmd.Start(); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(3)
+		}
+		if path := os.Getenv("GO_HELPER_CHILD_PID_FILE"); path != "" {
+			_ = os.WriteFile(path, []byte(strconv.Itoa(cmd.Process.Pid)), 0644)
+		}
+		_ = cmd.Wait()
+		os.Exit(0)
 
 	default:
 		fmt.Fprintf(os.Stderr, "unknown GO_HELPER_ACTION: %s\n", action)

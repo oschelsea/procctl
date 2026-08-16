@@ -1,0 +1,385 @@
+package process
+
+import (
+	"context"
+	"fmt"
+	"sort"
+	"sync"
+	"time"
+
+	"procctl/config"
+)
+
+// Controller 负责编排依赖关系和全局生命周期；单进程状态由 ProcessSupervisor 独占。
+type Controller struct {
+	opMu sync.Mutex
+	mu   sync.RWMutex
+
+	specs        map[string]config.ProcessSpec
+	supervisors  map[string]*ProcessSupervisor
+	topo         []string
+	shuttingDown bool
+}
+
+func NewController(specs []config.ProcessSpec, registry *PidRegistry) (*Controller, error) {
+	if len(specs) == 0 {
+		return nil, fmt.Errorf("进程配置列表不能为空")
+	}
+	ownedSpecs := make([]config.ProcessSpec, len(specs))
+	for i, spec := range specs {
+		ownedSpecs[i] = spec.Clone()
+	}
+	if err := config.ValidateSpecs(ownedSpecs); err != nil {
+		return nil, err
+	}
+	topo, err := topologicalOrder(ownedSpecs)
+	if err != nil {
+		return nil, err
+	}
+	c := &Controller{
+		specs:       make(map[string]config.ProcessSpec, len(specs)),
+		supervisors: make(map[string]*ProcessSupervisor, len(specs)),
+		topo:        topo,
+	}
+	for _, spec := range ownedSpecs {
+		c.specs[spec.Name] = spec
+		c.supervisors[spec.Name] = NewProcessSupervisor(spec, nil, nil, registry)
+	}
+	return c, nil
+}
+
+func (c *Controller) StartProcess(ctx context.Context, name string) error {
+	c.opMu.Lock()
+	defer c.opMu.Unlock()
+	if err := c.ensureAcceptingStarts(); err != nil {
+		return err
+	}
+	if _, ok := c.specs[name]; !ok {
+		return fmt.Errorf("进程不存在: %s", name)
+	}
+	closure := map[string]bool{}
+	c.addDependencyClosure(name, closure)
+	if len(c.specs[name].Dependencies) > 0 {
+		if err := c.supervisors[name].waitForDependencies(ctx); err != nil {
+			c.notifyDependencyFailed(name, err)
+			return err
+		}
+	}
+	for _, current := range c.topo {
+		if !closure[current] {
+			continue
+		}
+		spec := c.specs[current]
+		if !spec.Enabled {
+			err := fmt.Errorf("依赖或目标进程 %s 已禁用", current)
+			c.notifyDependencyFailed(name, err)
+			return err
+		}
+		if err := c.supervisors[current].Start(ctx); err != nil {
+			wrapped := fmt.Errorf("启动进程 %s: %w", current, err)
+			c.notifyDependencyFailed(name, wrapped)
+			return wrapped
+		}
+		if current != name {
+			if err := c.waitReady(ctx, current); err != nil {
+				wrapped := fmt.Errorf("等待依赖 %s 就绪: %w", current, err)
+				c.notifyDependencyFailed(name, wrapped)
+				return wrapped
+			}
+		}
+	}
+	return nil
+}
+
+func (c *Controller) StopProcess(ctx context.Context, name string) error {
+	c.opMu.Lock()
+	defer c.opMu.Unlock()
+	supervisor, ok := c.supervisors[name]
+	if !ok {
+		return fmt.Errorf("进程不存在: %s", name)
+	}
+	return supervisor.Stop(ctx)
+}
+
+func (c *Controller) RestartProcess(ctx context.Context, name string) error {
+	c.opMu.Lock()
+	defer c.opMu.Unlock()
+	if err := c.ensureAcceptingStarts(); err != nil {
+		return err
+	}
+	spec, ok := c.specs[name]
+	if !ok {
+		return fmt.Errorf("进程不存在: %s", name)
+	}
+	if !spec.Enabled {
+		return fmt.Errorf("进程 %s 已禁用", name)
+	}
+	for _, dependency := range spec.Dependencies {
+		if err := c.startDependencyTree(ctx, dependency); err != nil {
+			return err
+		}
+	}
+	return c.supervisors[name].Restart(ctx)
+}
+
+func (c *Controller) StartAll(ctx context.Context) []ProcessOperationResult {
+	c.opMu.Lock()
+	defer c.opMu.Unlock()
+	if err := c.ensureAcceptingStarts(); err != nil {
+		return []ProcessOperationResult{{Name: "*", Err: err}}
+	}
+	selected := map[string]bool{}
+	for name, spec := range c.specs {
+		if spec.Enabled && spec.AutoStart {
+			c.addDependencyClosure(name, selected)
+		}
+	}
+	for name := range selected {
+		if len(c.specs[name].Dependencies) > 0 {
+			_ = c.supervisors[name].waitForDependencies(ctx)
+		}
+	}
+	levels := c.levels(selected)
+	results := make([]ProcessOperationResult, 0, len(selected))
+	failed := make(map[string]error, len(selected))
+	for _, level := range levels {
+		levelResults := make([]ProcessOperationResult, len(level))
+		var wg sync.WaitGroup
+		for i, name := range level {
+			if err := c.dependencyFailure(name, failed); err != nil {
+				levelResults[i] = ProcessOperationResult{Name: name, Err: err}
+				_ = c.supervisors[name].dependencyFailed(ctx, err)
+				continue
+			}
+			wg.Add(1)
+			go func(index int, processName string) {
+				defer wg.Done()
+				spec := c.specs[processName]
+				if !spec.Enabled {
+					levelResults[index] = ProcessOperationResult{Name: processName, Err: fmt.Errorf("进程已禁用")}
+					return
+				}
+				err := c.supervisors[processName].Start(ctx)
+				if err == nil {
+					err = c.waitReady(ctx, processName)
+					if err != nil {
+						err = fmt.Errorf("等待就绪: %w", err)
+					}
+				}
+				levelResults[index] = ProcessOperationResult{Name: processName, Err: err}
+			}(i, name)
+		}
+		wg.Wait()
+		results = append(results, levelResults...)
+		for _, result := range levelResults {
+			if result.Err != nil {
+				failed[result.Name] = result.Err
+			}
+		}
+	}
+	return results
+}
+
+func (c *Controller) dependencyFailure(name string, failed map[string]error) error {
+	for _, dependency := range c.specs[name].Dependencies {
+		if err, ok := failed[dependency]; ok {
+			return fmt.Errorf("依赖 %s 未就绪: %w", dependency, err)
+		}
+	}
+	return nil
+}
+
+func (c *Controller) StopAll(ctx context.Context) []ProcessOperationResult {
+	c.opMu.Lock()
+	defer c.opMu.Unlock()
+	return c.stopAllLocked(ctx)
+}
+
+func (c *Controller) Shutdown(ctx context.Context) []ProcessOperationResult {
+	c.opMu.Lock()
+	defer c.opMu.Unlock()
+	c.BeginShutdown()
+	results := c.stopAllLocked(ctx)
+	for i := len(c.topo) - 1; i >= 0; i-- {
+		name := c.topo[i]
+		if err := c.supervisors[name].Close(ctx); err != nil {
+			results = append(results, ProcessOperationResult{Name: name, Err: fmt.Errorf("关闭 supervisor: %w", err)})
+		}
+	}
+	return results
+}
+
+// BeginShutdown 原子关闭启动闸门；可在耗时的停止流程开始前调用。
+func (c *Controller) BeginShutdown() {
+	c.mu.Lock()
+	c.shuttingDown = true
+	c.mu.Unlock()
+}
+
+func (c *Controller) Snapshots() []ProcessSnapshot {
+	result := make([]ProcessSnapshot, 0, len(c.supervisors))
+	for _, supervisor := range c.supervisors {
+		result = append(result, supervisor.Snapshot())
+	}
+	sort.Slice(result, func(i, j int) bool { return result[i].Name < result[j].Name })
+	return result
+}
+
+func (c *Controller) Snapshot(name string) (ProcessSnapshot, bool) {
+	supervisor, ok := c.supervisors[name]
+	if !ok {
+		return ProcessSnapshot{}, false
+	}
+	return supervisor.Snapshot(), true
+}
+
+func (c *Controller) stopAllLocked(ctx context.Context) []ProcessOperationResult {
+	results := make([]ProcessOperationResult, 0, len(c.topo))
+	selected := make(map[string]bool, len(c.specs))
+	for name := range c.specs {
+		selected[name] = true
+	}
+	levels := c.levels(selected)
+	for levelIndex := len(levels) - 1; levelIndex >= 0; levelIndex-- {
+		level := levels[levelIndex]
+		levelResults := make([]ProcessOperationResult, len(level))
+		var wg sync.WaitGroup
+		for i, name := range level {
+			wg.Add(1)
+			go func(index int, processName string) {
+				defer wg.Done()
+				levelResults[index] = ProcessOperationResult{Name: processName, Err: c.supervisors[processName].Stop(ctx)}
+			}(i, name)
+		}
+		wg.Wait()
+		results = append(results, levelResults...)
+	}
+	return results
+}
+
+func (c *Controller) startDependencyTree(ctx context.Context, name string) error {
+	spec, ok := c.specs[name]
+	if !ok {
+		return fmt.Errorf("依赖进程不存在: %s", name)
+	}
+	for _, dependency := range spec.Dependencies {
+		if err := c.startDependencyTree(ctx, dependency); err != nil {
+			return err
+		}
+	}
+	if err := c.supervisors[name].Start(ctx); err != nil {
+		return fmt.Errorf("启动依赖 %s: %w", name, err)
+	}
+	return c.waitReady(ctx, name)
+}
+
+func (c *Controller) waitReady(ctx context.Context, name string) error {
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		snapshot, ok := c.Snapshot(name)
+		if !ok {
+			return fmt.Errorf("进程不存在")
+		}
+		if snapshot.Ready() {
+			return nil
+		}
+		if snapshot.Phase == PhaseFailed || snapshot.Phase == PhaseStopFailed || snapshot.DesiredState == DesiredDown {
+			if snapshot.LastError != "" {
+				return fmt.Errorf("%s", snapshot.LastError)
+			}
+			return fmt.Errorf("进程状态为 %s", snapshot.Phase)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+		}
+	}
+}
+
+func (c *Controller) ensureAcceptingStarts() error {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.shuttingDown {
+		return fmt.Errorf("控制器正在关闭，拒绝启动新进程")
+	}
+	return nil
+}
+
+// notifyDependencyFailed 将依赖启动失败通知目标进程，使其从 WAITING_DEPENDENCY 进入 FAILED。
+// 使用独立超时上下文，避免调用方 ctx 已取消时通知丢失导致状态悬挂。
+func (c *Controller) notifyDependencyFailed(name string, err error) {
+	notifyCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = c.supervisors[name].dependencyFailed(notifyCtx, err)
+}
+
+func (c *Controller) addDependencyClosure(name string, selected map[string]bool) {
+	if selected[name] {
+		return
+	}
+	selected[name] = true
+	for _, dependency := range c.specs[name].Dependencies {
+		c.addDependencyClosure(dependency, selected)
+	}
+}
+
+func (c *Controller) levels(selected map[string]bool) [][]string {
+	remaining := make(map[string]int, len(selected))
+	dependents := make(map[string][]string, len(selected))
+	for name := range selected {
+		remaining[name] = 0
+		for _, dependency := range c.specs[name].Dependencies {
+			if selected[dependency] {
+				remaining[name]++
+				dependents[dependency] = append(dependents[dependency], name)
+			}
+		}
+	}
+	var levels [][]string
+	for len(remaining) > 0 {
+		var level []string
+		for name, count := range remaining {
+			if count == 0 {
+				level = append(level, name)
+			}
+		}
+		sort.Slice(level, func(i, j int) bool {
+			left, right := c.specs[level[i]], c.specs[level[j]]
+			if left.Priority != right.Priority {
+				return left.Priority < right.Priority
+			}
+			return level[i] < level[j]
+		})
+		if len(level) == 0 {
+			break
+		}
+		levels = append(levels, level)
+		for _, name := range level {
+			delete(remaining, name)
+			for _, dependent := range dependents[name] {
+				remaining[dependent]--
+			}
+		}
+	}
+	return levels
+}
+
+func topologicalOrder(specs []config.ProcessSpec) ([]string, error) {
+	selected := make(map[string]bool, len(specs))
+	c := &Controller{specs: make(map[string]config.ProcessSpec, len(specs))}
+	for _, spec := range specs {
+		c.specs[spec.Name] = spec
+		selected[spec.Name] = true
+	}
+	levels := c.levels(selected)
+	var result []string
+	for _, level := range levels {
+		result = append(result, level...)
+	}
+	if len(result) != len(specs) {
+		return nil, fmt.Errorf("依赖图包含循环")
+	}
+	return result, nil
+}

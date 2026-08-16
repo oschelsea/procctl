@@ -5,22 +5,16 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
-
-	"procctl/config"
-	"procctl/process"
 )
 
 // TestStatusWriterWriteFinalIsLast 验证 WriteFinal 先停止周期写入再写 STOPPED，
 // 后续周期写入不会覆盖最终状态。
 func TestStatusWriterWriteFinalIsLast(t *testing.T) {
 	dir := t.TempDir()
-	cfg := &config.ProcessConfig{Name: "sw-final", Command: "dummy"}
-	cfg.ApplyDefaults()
-	pm := process.NewProcessManager()
-	pm.Initialize([]*config.ProcessConfig{cfg})
+	controller := newAppTestController(t, appTestSpec("sw-final", ""))
 
 	path := filepath.Join(dir, StatusFileName)
-	sw := NewStatusWriter(pm, path, "test.yml")
+	sw := NewStatusWriter(controller, path, "test.yml")
 	sw.Start()
 
 	sw.SetState("RUNNING")
@@ -43,13 +37,10 @@ func TestStatusWriterWriteFinalIsLast(t *testing.T) {
 // TestStatusWriterStopIdempotent 验证 Stop 和 WriteFinal 可多次安全调用。
 func TestStatusWriterStopIdempotent(t *testing.T) {
 	dir := t.TempDir()
-	cfg := &config.ProcessConfig{Name: "sw-idem", Command: "dummy"}
-	cfg.ApplyDefaults()
-	pm := process.NewProcessManager()
-	pm.Initialize([]*config.ProcessConfig{cfg})
+	controller := newAppTestController(t, appTestSpec("sw-idem", ""))
 
 	path := filepath.Join(dir, StatusFileName)
-	sw := NewStatusWriter(pm, path, "test.yml")
+	sw := NewStatusWriter(controller, path, "test.yml")
 	sw.Start()
 
 	sw.Stop()
@@ -65,15 +56,12 @@ func TestStatusWriterStopIdempotent(t *testing.T) {
 
 // TestReportStatusLoopStopsOnSignal 验证 reportStatusLoop 收到停止信号后退出。
 func TestReportStatusLoopStopsOnSignal(t *testing.T) {
-	cfg := &config.ProcessConfig{Name: "rsl-test", Command: "dummy"}
-	cfg.ApplyDefaults()
-	pm := process.NewProcessManager()
-	pm.Initialize([]*config.ProcessConfig{cfg})
+	controller := newAppTestController(t, appTestSpec("rsl-test", ""))
 
 	stopCh := make(chan struct{})
 	done := make(chan struct{})
 	go func() {
-		reportStatusLoop(pm, stopCh)
+		reportStatusLoop(controller, stopCh)
 		close(done)
 	}()
 
@@ -91,13 +79,10 @@ func TestReportStatusLoopStopsOnSignal(t *testing.T) {
 // TestControllerStatusFreshAfterWrite 验证新写入的状态文件判为新鲜。
 func TestControllerStatusFreshAfterWrite(t *testing.T) {
 	dir := t.TempDir()
-	cfg := &config.ProcessConfig{Name: "fresh-test", Command: "dummy"}
-	cfg.ApplyDefaults()
-	pm := process.NewProcessManager()
-	pm.Initialize([]*config.ProcessConfig{cfg})
+	controller := newAppTestController(t, appTestSpec("fresh-test", ""))
 
 	path := filepath.Join(dir, StatusFileName)
-	sw := NewStatusWriter(pm, path, "test.yml")
+	sw := NewStatusWriter(controller, path, "test.yml")
 	sw.WriteNow()
 
 	st := ReadControllerStatus(dir)

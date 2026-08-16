@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
@@ -12,13 +13,10 @@ import (
 
 func TestStatusWriterRoundTripAndFreshness(t *testing.T) {
 	dir := t.TempDir()
-	cfg := &config.ProcessConfig{Name: "demo", DisplayName: "演示", Command: "dummy"}
-	cfg.ApplyDefaults()
-	pm := process.NewProcessManager()
-	pm.Initialize([]*config.ProcessConfig{cfg})
+	controller := newAppTestController(t, appTestSpec("demo", "演示"))
 
 	path := filepath.Join(dir, StatusFileName)
-	sw := NewStatusWriter(pm, path, "processes.yml")
+	sw := NewStatusWriter(controller, path, "processes.yml")
 	sw.WriteNow()
 
 	st := ReadControllerStatus(dir)
@@ -56,4 +54,37 @@ func TestStatusWriterRoundTripAndFreshness(t *testing.T) {
 	if st.IsFresh() {
 		t.Fatal("stale status should not be fresh")
 	}
+}
+
+// appTestSpec 返回不会真实启动的最小合法进程配置。
+func appTestSpec(name, displayName string) config.ProcessSpec {
+	return config.ProcessSpec{
+		Name:        name,
+		DisplayName: displayName,
+		Enabled:     true,
+		Exec:        config.ExecSpec{Command: "dummy", WorkingDir: "."},
+		Restart: config.RestartSpec{
+			Policy:       config.RestartNever,
+			MaxAttempts:  0,
+			InitialDelay: time.Second,
+			MaxDelay:     time.Minute,
+			Multiplier:   2,
+		},
+		Health:   config.HealthSpec{Type: config.HealthDisabled},
+		Shutdown: config.ShutdownSpec{Timeout: time.Second},
+	}
+}
+
+func newAppTestController(t *testing.T, specs ...config.ProcessSpec) *process.Controller {
+	t.Helper()
+	controller, err := process.NewController(specs, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		controller.Shutdown(ctx)
+	})
+	return controller
 }

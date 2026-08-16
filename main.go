@@ -13,7 +13,7 @@ import (
 	"procctl/internal/service"
 )
 
-const version = "1.2.0"
+const version = "2.0.0"
 
 // options 解析后的命令行选项。
 type options struct {

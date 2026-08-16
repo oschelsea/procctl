@@ -8,8 +8,6 @@ import (
 	"os/exec"
 	"syscall"
 	"time"
-
-	"procctl/model"
 )
 
 // setupSysProcAttr 将子进程设置为新进程组的组长，
