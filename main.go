@@ -17,14 +17,15 @@ const version = "2.0.0"
 
 // options 解析后的命令行选项。
 type options struct {
-	configFile  string
-	operation   string // "" / start / stop / status / restart / install / uninstall
-	daemonMode  bool
-	serviceMode bool
-	force       bool
-	help        bool
-	version     bool
-	workdir     string
+	configFile     string
+	configExplicit bool   // 用户是否显式指定了配置文件
+	operation      string // "" / start / stop / status / restart / install / uninstall
+	daemonMode     bool
+	serviceMode    bool
+	force          bool
+	help           bool
+	version        bool
+	workdir        string
 }
 
 // parseArgs 解析命令行参数。
@@ -56,6 +57,7 @@ func parseArgs(args []string) (*options, error) {
 				return nil, fmt.Errorf("--config 需要一个配置文件参数")
 			}
 			opts.configFile = args[i]
+			opts.configExplicit = true
 		case "start", "stop", "status", "restart", "install", "uninstall":
 			opts.operation = arg
 		default:
@@ -63,9 +65,27 @@ func parseArgs(args []string) (*options, error) {
 				return nil, fmt.Errorf("未知参数: %s", arg)
 			}
 			opts.configFile = arg
+			opts.configExplicit = true
 		}
 	}
 	return opts, nil
+}
+
+// resolveDefaultConfigFile 决定未显式指定配置文件时的默认文件：
+// 优先 processes.yml，不存在时回退到 config.yml。
+func resolveDefaultConfigFile() string {
+	if fileExists("processes.yml") {
+		return "processes.yml"
+	}
+	if fileExists("config.yml") {
+		return "config.yml"
+	}
+	return "processes.yml"
+}
+
+func fileExists(path string) bool {
+	st, err := os.Stat(path)
+	return err == nil && !st.IsDir()
 }
 
 func main() {
@@ -95,6 +115,11 @@ func main() {
 		}
 		app.SetupLogging()
 		os.Exit(service.RunService(opts.configFile, opts.workdir))
+	}
+
+	// 未显式指定配置文件时，默认使用 processes.yml，不存在时回退到 config.yml
+	if !opts.configExplicit {
+		opts.configFile = resolveDefaultConfigFile()
 	}
 
 	app.SetupLogging()
@@ -139,7 +164,7 @@ func printUsage() {
 	fmt.Println("  procctl uninstall                   卸载开机自启服务")
 	fmt.Println("  procctl --help | --version          帮助 / 版本号")
 	fmt.Println()
-	fmt.Println("配置文件默认为当前目录下的 processes.yml；数据目录默认为 data/。")
+	fmt.Println("配置文件默认为当前目录下的 processes.yml（不存在时回退 config.yml）；数据目录默认为 data/。")
 	fmt.Println("install/uninstall 必须在产品根目录执行，服务名基于目录名生成。")
 	fmt.Println("交互模式下输入 'help' 查看可用命令。")
 }

@@ -1,26 +1,31 @@
 package main
 
-import "testing"
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
 
 func TestParseArgsOperations(t *testing.T) {
 	cases := []struct {
-		args       []string
-		operation  string
-		configFile string
-		daemon     bool
-		force      bool
-		service    bool
-		workdir    string
+		args           []string
+		operation      string
+		configFile     string
+		configExplicit bool
+		daemon         bool
+		force          bool
+		service        bool
+		workdir        string
 	}{
-		{nil, "", "processes.yml", false, false, false, ""},
-		{[]string{"start"}, "start", "processes.yml", false, false, false, ""},
-		{[]string{"stop", "--force"}, "stop", "processes.yml", false, true, false, ""},
-		{[]string{"status"}, "status", "processes.yml", false, false, false, ""},
-		{[]string{"restart", "my.yml"}, "restart", "my.yml", false, false, false, ""},
-		{[]string{"my.yml", "--daemon"}, "", "my.yml", true, false, false, ""},
-		{[]string{"install"}, "install", "processes.yml", false, false, false, ""},
-		{[]string{"uninstall"}, "uninstall", "processes.yml", false, false, false, ""},
-		{[]string{"--service", "--workdir", "D:/products/a", "--config", "a.yml"}, "", "a.yml", false, false, true, "D:/products/a"},
+		{nil, "", "processes.yml", false, false, false, false, ""},
+		{[]string{"start"}, "start", "processes.yml", false, false, false, false, ""},
+		{[]string{"stop", "--force"}, "stop", "processes.yml", false, false, true, false, ""},
+		{[]string{"status"}, "status", "processes.yml", false, false, false, false, ""},
+		{[]string{"restart", "my.yml"}, "restart", "my.yml", true, false, false, false, ""},
+		{[]string{"my.yml", "--daemon"}, "", "my.yml", true, true, false, false, ""},
+		{[]string{"install"}, "install", "processes.yml", false, false, false, false, ""},
+		{[]string{"uninstall"}, "uninstall", "processes.yml", false, false, false, false, ""},
+		{[]string{"--service", "--workdir", "D:/products/a", "--config", "a.yml"}, "", "a.yml", true, false, false, true, "D:/products/a"},
 	}
 	for _, c := range cases {
 		opts, err := parseArgs(c.args)
@@ -28,14 +33,42 @@ func TestParseArgsOperations(t *testing.T) {
 			t.Fatalf("parseArgs(%v) error: %v", c.args, err)
 		}
 		if opts.operation != c.operation || opts.configFile != c.configFile ||
-			opts.daemonMode != c.daemon || opts.force != c.force ||
-			opts.serviceMode != c.service || opts.workdir != c.workdir {
-			t.Fatalf("parseArgs(%v) = %+v, want operation=%q config=%q daemon=%v force=%v service=%v workdir=%q",
-				c.args, opts, c.operation, c.configFile, c.daemon, c.force, c.service, c.workdir)
+			opts.configExplicit != c.configExplicit || opts.daemonMode != c.daemon ||
+			opts.force != c.force || opts.serviceMode != c.service || opts.workdir != c.workdir {
+			t.Fatalf("parseArgs(%v) = %+v, want operation=%q config=%q explicit=%v daemon=%v force=%v service=%v workdir=%q",
+				c.args, opts, c.operation, c.configFile, c.configExplicit, c.daemon, c.force, c.service, c.workdir)
 		}
 	}
 
 	if _, err := parseArgs([]string{"--unknown"}); err == nil {
 		t.Fatal("expected error for unknown flag")
+	}
+}
+
+func TestResolveDefaultConfigFile(t *testing.T) {
+	dir := t.TempDir()
+	old, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(old) })
+
+	if got := resolveDefaultConfigFile(); got != "processes.yml" {
+		t.Fatalf("no config files: got %q, want processes.yml", got)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "config.yml"), []byte("version: 2\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if got := resolveDefaultConfigFile(); got != "config.yml" {
+		t.Fatalf("only config.yml: got %q, want config.yml", got)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "processes.yml"), []byte("version: 2\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if got := resolveDefaultConfigFile(); got != "processes.yml" {
+		t.Fatalf("both present: got %q, want processes.yml", got)
 	}
 }

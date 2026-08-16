@@ -1,6 +1,7 @@
 # 构建产物
 *.exe
 *.exe~
+procctl
 
 # 日志
 logs/

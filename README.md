@@ -7,10 +7,15 @@
 ## 快速开始
 
 ```bash
-# 构建控制器和示例服务
-go build -o procctl ./
+# Windows：构建控制器和示例服务
+go build -o procctl.exe ./
 go build -o example/console_service.exe ./example/console_service
 go build -o example/test_port_service.exe ./example/test_port_service
+
+# Linux/macOS：构建控制器和示例服务
+go build -o procctl ./
+go build -o example/console_service ./example/console_service
+go build -o example/test_port_service ./example/test_port_service
 
 # 后台启动、查询、停止和重启
 ./procctl start processes.yml
@@ -171,6 +176,8 @@ procctl [config.yml]              # 交互模式
 procctl [config.yml] --daemon     # 前台守护模式
 procctl install | uninstall
 ```
+
+`[config.yml]` 是配置文件路径的占位符，可省略；省略时默认加载当前目录下的 `processes.yml`，若不存在则自动回退到 `config.yml`。快速开始示例使用仓库自带的 `processes.yml`，因此两者写法等价。
 
 交互模式支持 `status [name]`、`list`、`start <name>`、`stop <name>`、`restart <name>`、`stop-all`、`exit`。
 
