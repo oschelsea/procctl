@@ -4,11 +4,28 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"procctl/config"
 )
+
+type failOnceRunner struct {
+	base  ProcessRunner
+	calls atomic.Int32
+}
+
+func (r *failOnceRunner) Start(spec config.ProcessSpec, generation uint64) (*ProcessHandle, error) {
+	if r.calls.Add(1) == 1 {
+		return nil, errors.New("transient start failure")
+	}
+	return r.base.Start(spec, generation)
+}
+
+func (r *failOnceRunner) Terminate(ctx context.Context, spec config.ProcessSpec, handle *ProcessHandle) error {
+	return r.base.Terminate(ctx, spec, handle)
+}
 
 func TestControllerStartAllBlocksDependentsAfterDependencyFailure(t *testing.T) {
 	dependency := supervisorTestSpec(t, "database", "sleep")
@@ -64,6 +81,103 @@ func TestControllerStartsDependencyDAGAndShutsDown(t *testing.T) {
 		}
 	}
 	for _, result := range controller.Shutdown(ctx) {
+		if result.Err != nil {
+			t.Fatalf("shutdown %s: %v", result.Name, result.Err)
+		}
+	}
+}
+
+func TestControllerWaitsForInitialStartRetryBeforeStartingDependent(t *testing.T) {
+	dependency := supervisorTestSpec(t, "retry-database", "sleep")
+	dependency.Restart.InitialDelay = 10 * time.Millisecond
+	dependency.Restart.MaxDelay = 10 * time.Millisecond
+	dependency.Restart.Jitter = 0
+	service := supervisorTestSpec(t, "retry-service", "sleep")
+	service.Dependencies = []string{dependency.Name}
+
+	controller, err := NewController([]config.ProcessSpec{service, dependency}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := controller.supervisors[dependency.Name].Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	controller.supervisors[dependency.Name] = NewProcessSupervisor(
+		dependency,
+		&failOnceRunner{base: NewOSProcessRunner()},
+		nil,
+		nil,
+	)
+
+	for _, result := range controller.StartAll(ctx) {
+		if result.Err != nil {
+			t.Fatalf("start %s: %v", result.Name, result.Err)
+		}
+	}
+	for _, name := range []string{dependency.Name, service.Name} {
+		snapshot, _ := controller.Snapshot(name)
+		if !snapshot.Ready() {
+			t.Fatalf("%s not ready after retry: %+v", name, snapshot)
+		}
+	}
+	for _, result := range controller.Shutdown(ctx) {
+		if result.Err != nil {
+			t.Fatalf("shutdown %s: %v", result.Name, result.Err)
+		}
+	}
+}
+
+func TestControllerSerializesStartProcessAndStopAll(t *testing.T) {
+	dependency := supervisorTestSpec(t, "serial-dependency", "sleep")
+	dependency.Restart.Policy = config.RestartNever
+	dependency.Health = config.HealthSpec{
+		Type:             config.HealthTCP,
+		Address:          "127.0.0.1:1",
+		InitialDelay:     0,
+		Interval:         20 * time.Millisecond,
+		Timeout:          10 * time.Millisecond,
+		FailureThreshold: 1,
+	}
+	service := supervisorTestSpec(t, "serial-service", "sleep")
+	service.Dependencies = []string{dependency.Name}
+	controller, err := NewController([]config.ProcessSpec{service, dependency}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	startCtx, cancelStart := context.WithCancel(context.Background())
+	startDone := make(chan error, 1)
+	go func() { startDone <- controller.StartProcess(startCtx, service.Name) }()
+	waitSnapshot(t, controller.supervisors[dependency.Name], 3*time.Second, func(snapshot ProcessSnapshot) bool {
+		return snapshot.PID > 0 && snapshot.Health == HealthUnhealthy
+	})
+
+	stopCtx, cancelStop := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancelStop()
+	stopDone := make(chan []ProcessOperationResult, 1)
+	go func() { stopDone <- controller.StopAll(stopCtx) }()
+	select {
+	case results := <-stopDone:
+		t.Fatalf("stop-all bypassed active start operation: %+v", results)
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	cancelStart()
+	if err := <-startDone; !errors.Is(err, context.Canceled) {
+		t.Fatalf("start result = %v, want context canceled", err)
+	}
+	for _, result := range <-stopDone {
+		if result.Err != nil {
+			t.Fatalf("stop %s: %v", result.Name, result.Err)
+		}
+	}
+	snapshot, _ := controller.Snapshot(service.Name)
+	if snapshot.Phase != PhaseStopped && snapshot.Phase != PhaseFailed {
+		t.Fatalf("dependent state did not converge: %+v", snapshot)
+	}
+	for _, result := range controller.Shutdown(stopCtx) {
 		if result.Err != nil {
 			t.Fatalf("shutdown %s: %v", result.Name, result.Err)
 		}

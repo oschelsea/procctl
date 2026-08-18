@@ -78,3 +78,13 @@ func TestCleanerSupportsNilRegistry(t *testing.T) {
 		Shutdown: config.ShutdownSpec{Timeout: time.Second},
 	}})
 }
+
+func TestFindProcessesByKeywordsExcludesCurrentProcess(t *testing.T) {
+	keyword := filepath.Base(os.Args[0])
+	pids := NewProcessCleaner(nil).findProcessesByKeywords([]string{keyword})
+	for _, pid := range pids {
+		if pid == os.Getpid() {
+			t.Fatalf("current process matched cleanup keyword %q", keyword)
+		}
+	}
+}

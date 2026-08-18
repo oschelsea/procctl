@@ -70,7 +70,8 @@ type ProcessSupervisor struct {
 	cancel   context.CancelFunc
 	workers  sync.WaitGroup
 
-	snapshot atomic.Value // ProcessSnapshot
+	snapshot    atomic.Value // ProcessSnapshot
+	probeActive atomic.Int32
 
 	// 以下字段仅允许事件循环访问。
 	phase        Phase
@@ -200,17 +201,21 @@ func (s *ProcessSupervisor) request(ctx context.Context, request any) error {
 }
 
 func (s *ProcessSupervisor) Close(ctx context.Context) error {
-	// 用独立 context 停止进程，避免调用方 ctx 取消导致关闭流程中断
-	stopCtx, stopCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	// 正常停止尊重调用方预算，最多等待 30 秒。
+	stopCtx, stopCancel := context.WithTimeout(ctx, 30*time.Second)
 	defer stopCancel()
 	if err := s.Stop(stopCtx); err != nil {
 		slog.Warn("supervisor 关闭前停止进程失败，继续关闭", "name", s.spec.Name, "err", err)
-		// 兜底：停止失败（STOP_FAILED 等）时进程可能仍存活，
-		// 强制终止进程树，避免遗留孤儿进程
-		s.forceKill(stopCtx)
+		// 强杀必须使用新的独立预算，不能复用已经超时的 stopCtx。
+		killCtx, killCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		s.forceKill(killCtx)
+		killCancel()
 	}
 
-	// closeRequest 也使用独立 context，确保事件循环一定能收到关闭指令
+	// 最终资源回收使用独立短预算，确保调用方超时后也不会遗留事件循环。
 	closeCtx, closeCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer closeCancel()
 	reply := make(chan struct{}, 1)
@@ -602,8 +607,20 @@ func (s *ProcessSupervisor) handleHealthTimer(event healthTimerEvent) {
 		return
 	}
 	s.healthTimer = nil
+	// 允许一个旧 generation 的探测与当前探测短暂重叠，但全局最多保留两个，
+	// 防止不响应 context 的实现随定时器和重启无限泄漏 goroutine。
+	if active := s.probeActive.Add(1); active > 2 {
+		s.probeActive.Add(-1)
+		s.handleHealthResult(healthResultEvent{
+			generation: event.generation,
+			token:      event.token,
+			err:        fmt.Errorf("仍有健康检查未退出"),
+		})
+		return
+	}
 	// 探测使用独立超时 context，不挂在 rootCtx 上：即使探测实现未及时响应取消，
 	// 外层 goroutine 也会在超时后带着 ctx.Err 返回，不会阻塞 Close 的 workers.Wait。
+	// probeActive 为不响应取消的实现提供有界隔离。
 	ctx, cancel := context.WithTimeout(context.Background(), s.spec.Health.Timeout)
 	s.healthCancel = cancel
 	s.workers.Add(1)
@@ -611,7 +628,9 @@ func (s *ProcessSupervisor) handleHealthTimer(event healthTimerEvent) {
 		defer s.workers.Done()
 		result := make(chan error, 1)
 		go func() {
-			result <- s.prober.Probe(ctx, s.spec.Health)
+			err := s.prober.Probe(ctx, s.spec.Health)
+			s.probeActive.Add(-1)
+			result <- err
 		}()
 		var err error
 		select {
@@ -653,6 +672,14 @@ func (s *ProcessSupervisor) handleHealthResult(event healthResultEvent) {
 		return
 	}
 	s.health = HealthUnhealthy
+	if s.spec.Restart.Policy == config.RestartNever {
+		// never 策略只报告不健康，不主动杀死仍在运行的进程，并继续探测以允许恢复。
+		s.phase = PhaseRunning
+		s.updatedAt = time.Now()
+		s.publish()
+		s.scheduleHealth(s.spec.Health.Interval)
+		return
+	}
 	s.autoRestart = true
 	s.updatedAt = time.Now()
 	s.publish()

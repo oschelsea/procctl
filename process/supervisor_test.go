@@ -322,6 +322,35 @@ func TestSupervisorMarksTransientHealthFailureUnknown(t *testing.T) {
 	}
 }
 
+func TestSupervisorRestartNeverDoesNotKillUnhealthyProcess(t *testing.T) {
+	spec := supervisorTestSpec(t, "never-kill-unhealthy", "sleep")
+	spec.Restart.Policy = config.RestartNever
+	spec.Health = config.HealthSpec{
+		Type:             config.HealthTCP,
+		InitialDelay:     time.Millisecond,
+		Interval:         10 * time.Millisecond,
+		Timeout:          time.Second,
+		FailureThreshold: 1,
+	}
+	probe := &scriptedProbe{results: make(chan error, 1)}
+	probe.results <- errors.New("unhealthy")
+	s := NewProcessSupervisor(spec, nil, probe, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := s.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	unhealthy := waitSnapshot(t, s, 2*time.Second, func(snapshot ProcessSnapshot) bool {
+		return snapshot.Phase == PhaseRunning && snapshot.Health == HealthUnhealthy
+	})
+	if unhealthy.PID <= 0 || !model.IsPidAlive(unhealthy.PID) {
+		t.Fatalf("unhealthy process was terminated: %+v", unhealthy)
+	}
+	if err := s.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestProcessHandleWaitIsRepeatable(t *testing.T) {
 	spec := supervisorTestSpec(t, "repeat-wait", "exit_now")
 	handle, err := NewOSProcessRunner().Start(spec, 7)
@@ -382,12 +411,76 @@ type unresponsiveProbe struct {
 	started chan struct{}
 	once    sync.Once
 	block   chan struct{}
+	calls   atomic.Int32
 }
 
 func (p *unresponsiveProbe) Probe(ctx context.Context, spec config.HealthSpec) error {
+	p.calls.Add(1)
 	p.once.Do(func() { close(p.started) })
 	<-p.block // 永不关闭：不监听 ctx，模拟探测实现未及时响应取消
 	return errors.New("probe returned")
+}
+
+func TestSupervisorBoundsUnresponsiveProbeGoroutines(t *testing.T) {
+	spec := supervisorTestSpec(t, "bounded-stuck-probe", "sleep")
+	spec.Restart.Policy = config.RestartNever
+	spec.Health = config.HealthSpec{
+		Type:             config.HealthTCP,
+		Address:          "127.0.0.1:1",
+		InitialDelay:     time.Millisecond,
+		Interval:         5 * time.Millisecond,
+		Timeout:          10 * time.Millisecond,
+		FailureThreshold: 100,
+	}
+	probe := &unresponsiveProbe{started: make(chan struct{}), block: make(chan struct{})}
+	s := NewProcessSupervisor(spec, nil, probe, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := s.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-probe.started:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	time.Sleep(250 * time.Millisecond)
+	if calls := probe.calls.Load(); calls > 2 {
+		t.Fatalf("unresponsive probe calls = %d, want at most 2", calls)
+	}
+	close(probe.block)
+	if err := s.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSupervisorCloseUsesFreshForceKillBudget(t *testing.T) {
+	spec := supervisorTestSpec(t, "close-fresh-force-budget", "sleep")
+	spec.Shutdown.Timeout = time.Hour
+	runner := &controlledTerminateRunner{
+		base:    NewOSProcessRunner(),
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	s := NewProcessSupervisor(spec, runner, nil, nil)
+	startCtx, startCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer startCancel()
+	if err := s.Start(startCtx); err != nil {
+		t.Fatal(err)
+	}
+	pid := s.Snapshot().PID
+	closeCtx, closeCancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer closeCancel()
+	if err := s.Close(closeCtx); err != nil {
+		t.Fatalf("Close failed after force-kill fallback: %v", err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for model.IsPidAlive(pid) && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if model.IsPidAlive(pid) {
+		t.Fatalf("process %d survived Close fallback", pid)
+	}
 }
 
 func TestSupervisorCloseNotBlockedByUnresponsiveProbe(t *testing.T) {

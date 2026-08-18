@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
@@ -174,6 +175,9 @@ func (c *ProcessCleaner) findProcessesByKeywords(keywords []string) []int {
 		return nil
 	}
 	for _, proc := range procs {
+		if int(proc.Pid) == os.Getpid() {
+			continue
+		}
 		cmdline, err := proc.Cmdline()
 		if err != nil || cmdline == "" {
 			continue

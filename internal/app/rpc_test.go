@@ -147,3 +147,70 @@ func TestControllerRuntimeRPCConcurrentLifecycle(t *testing.T) {
 	}
 	statusWriter.WriteFinal()
 }
+
+func TestRPCStopAllInheritsRequestCancellation(t *testing.T) {
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := config.ProcessSpec{
+		Name:      "cancel-stop-all",
+		Enabled:   true,
+		AutoStart: false,
+		Exec: config.ExecSpec{
+			Command:    executable,
+			Args:       []string{"-test.run=TestRPCHelperProcess"},
+			WorkingDir: t.TempDir(),
+			Environment: map[string]string{
+				"GO_APP_RPC_HELPER": "1",
+			},
+		},
+		Restart: config.RestartSpec{
+			Policy:       config.RestartNever,
+			MaxAttempts:  0,
+			InitialDelay: time.Second,
+			MaxDelay:     time.Minute,
+			Multiplier:   2,
+		},
+		Health: config.HealthSpec{Type: config.HealthDisabled},
+		Shutdown: config.ShutdownSpec{
+			Command: executable,
+			Args:    []string{"-test.run=TestRPCHelperProcess"},
+			Timeout: 30 * time.Second,
+		},
+	}
+	controller, err := process.NewController([]config.ProcessSpec{spec}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	startCtx, startCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer startCancel()
+	if err := controller.StartProcess(startCtx, spec.Name); err != nil {
+		t.Fatal(err)
+	}
+	runtime := &ControllerRuntime{controller: controller, shutdownCh: make(chan string, 1)}
+
+	requestCtx, cancelRequest := context.WithCancel(context.Background())
+	responseCh := make(chan localrpc.Response, 1)
+	go func() {
+		responseCh <- runtime.handleRPC(requestCtx, localrpc.Request{Method: "stop-all"})
+	}()
+	time.Sleep(100 * time.Millisecond)
+	cancelRequest()
+	select {
+	case response := <-responseCh:
+		if response.OK {
+			t.Fatalf("canceled stop-all unexpectedly succeeded: %+v", response)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("stop-all did not respond to request cancellation")
+	}
+
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer shutdownCancel()
+	for _, result := range controller.Shutdown(shutdownCtx) {
+		if result.Err != nil {
+			t.Logf("shutdown fallback: %s: %v", result.Name, result.Err)
+		}
+	}
+}

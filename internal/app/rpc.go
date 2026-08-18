@@ -72,8 +72,8 @@ func (rt *ControllerRuntime) handleRPC(ctx context.Context, request localrpc.Req
 		}
 		return rpcError(rt.controller.RestartProcess(ctx, request.Name))
 	case "stop-all":
-		// 停止所有进程可能耗时较长，使用独立超时避免占用 RPC 连接预算
-		stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		// 保留最长五分钟预算，同时继承 RPC 取消信号，避免关闭期间长期占用 Controller 操作门。
+		stopCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 		defer cancel()
 		return rpcResults(rt.controller.StopAll(stopCtx))
 	case "shutdown":

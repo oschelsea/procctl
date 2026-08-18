@@ -60,18 +60,15 @@ func NewController(specs []config.ProcessSpec, registry *PidRegistry) (*Controll
 
 func (c *Controller) StartProcess(ctx context.Context, name string) error {
 	c.opMu.Lock()
+	defer c.opMu.Unlock()
 	if err := c.ensureAcceptingStarts(); err != nil {
-		c.opMu.Unlock()
 		return err
 	}
 	if _, ok := c.specs[name]; !ok {
-		c.opMu.Unlock()
 		return fmt.Errorf("进程不存在: %s", name)
 	}
 	closure := map[string]bool{}
 	c.addDependencyClosure(name, closure)
-	// specs/supervisors/topo 初始化后只读，释放锁后继续访问是安全的
-	c.opMu.Unlock()
 
 	if len(c.specs[name].Dependencies) > 0 {
 		if err := c.supervisors[name].waitForDependencies(ctx); err != nil {
@@ -94,17 +91,10 @@ func (c *Controller) StartProcess(ctx context.Context, name string) error {
 			c.notifyDependencyFailed(name, err)
 			return err
 		}
-		if err := c.supervisors[current].Start(ctx); err != nil {
+		if err := c.startSupervisor(ctx, current, current != name); err != nil {
 			wrapped := fmt.Errorf("启动进程 %s: %w", current, err)
 			c.notifyDependencyFailed(name, wrapped)
 			return wrapped
-		}
-		if current != name {
-			if err := c.waitReady(ctx, current); err != nil {
-				wrapped := fmt.Errorf("等待依赖 %s 就绪: %w", current, err)
-				c.notifyDependencyFailed(name, wrapped)
-				return wrapped
-			}
 		}
 	}
 	return nil
@@ -122,34 +112,34 @@ func (c *Controller) StopProcess(ctx context.Context, name string) error {
 
 func (c *Controller) RestartProcess(ctx context.Context, name string) error {
 	c.opMu.Lock()
+	defer c.opMu.Unlock()
 	if err := c.ensureAcceptingStarts(); err != nil {
-		c.opMu.Unlock()
 		return err
 	}
 	spec, ok := c.specs[name]
 	if !ok {
-		c.opMu.Unlock()
 		return fmt.Errorf("进程不存在: %s", name)
 	}
 	if !spec.Enabled {
-		c.opMu.Unlock()
 		return fmt.Errorf("进程 %s 已禁用", name)
 	}
-	// specs/supervisors 初始化后只读，释放锁后继续访问是安全的
-	c.opMu.Unlock()
 
 	for _, dependency := range spec.Dependencies {
 		if err := c.startDependencyTree(ctx, dependency); err != nil {
 			return err
 		}
 	}
-	return c.supervisors[name].Restart(ctx)
+	err := c.supervisors[name].Restart(ctx)
+	if err != nil && ctx.Err() == nil && c.supervisors[name].Snapshot().Phase == PhaseBackoff {
+		return nil
+	}
+	return err
 }
 
 func (c *Controller) StartAll(ctx context.Context) []ProcessOperationResult {
 	c.opMu.Lock()
+	defer c.opMu.Unlock()
 	if err := c.ensureAcceptingStarts(); err != nil {
-		c.opMu.Unlock()
 		return []ProcessOperationResult{{Name: "*", Err: err}}
 	}
 	selected := map[string]bool{}
@@ -158,9 +148,6 @@ func (c *Controller) StartAll(ctx context.Context) []ProcessOperationResult {
 			c.addDependencyClosure(name, selected)
 		}
 	}
-	// specs/supervisors 初始化后只读，释放锁后继续访问是安全的
-	c.opMu.Unlock()
-
 	for name := range selected {
 		if len(c.specs[name].Dependencies) > 0 {
 			if err := c.supervisors[name].waitForDependencies(ctx); err != nil {
@@ -177,7 +164,7 @@ func (c *Controller) StartAll(ctx context.Context) []ProcessOperationResult {
 		for i, name := range level {
 			if err := c.dependencyFailure(name, failed); err != nil {
 				levelResults[i] = ProcessOperationResult{Name: name, Err: err}
-				_ = c.supervisors[name].dependencyFailed(ctx, err)
+				c.notifyDependencyFailed(name, err)
 				continue
 			}
 			wg.Add(1)
@@ -193,12 +180,9 @@ func (c *Controller) StartAll(ctx context.Context) []ProcessOperationResult {
 					levelResults[index] = ProcessOperationResult{Name: processName, Err: fmt.Errorf("进程已禁用")}
 					return
 				}
-				err := c.supervisors[processName].Start(ctx)
-				if err == nil {
-					err = c.waitReady(ctx, processName)
-					if err != nil {
-						err = fmt.Errorf("等待就绪: %w", err)
-					}
+				err := c.startSupervisor(ctx, processName, true)
+				if err != nil {
+					err = fmt.Errorf("等待就绪: %w", err)
 				}
 				levelResults[index] = ProcessOperationResult{Name: processName, Err: err}
 			}(i, name)
@@ -333,10 +317,26 @@ func (c *Controller) startDependencyTree(ctx context.Context, name string) error
 			return err
 		}
 	}
-	if err := c.supervisors[name].Start(ctx); err != nil {
+	if err := c.startSupervisor(ctx, name, true); err != nil {
 		return fmt.Errorf("启动依赖 %s: %w", name, err)
 	}
-	return c.waitReady(ctx, name)
+	return nil
+}
+
+// startSupervisor 启动进程；初次启动失败但已进入 BACKOFF 时，继续等待重试结果，
+// 避免 Controller 将可自动恢复的启动错误误判为最终失败。
+func (c *Controller) startSupervisor(ctx context.Context, name string, waitReady bool) error {
+	supervisor := c.supervisors[name]
+	err := supervisor.Start(ctx)
+	if err != nil {
+		if ctx.Err() != nil || supervisor.Snapshot().Phase != PhaseBackoff {
+			return err
+		}
+	}
+	if waitReady {
+		return c.waitReady(ctx, name)
+	}
+	return nil
 }
 
 func (c *Controller) waitReady(ctx context.Context, name string) error {
