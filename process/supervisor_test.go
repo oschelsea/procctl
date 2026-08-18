@@ -376,6 +376,114 @@ func TestSupervisorStopsEntireProcessTree(t *testing.T) {
 	}
 }
 
+// unresponsiveProbe 模拟不监听 ctx 取消的探测实现：Probe 永久阻塞，
+// 用于验证 H3 修复——关闭流程不应被不响应的探测 goroutine 阻塞。
+type unresponsiveProbe struct {
+	started chan struct{}
+	once    sync.Once
+	block   chan struct{}
+}
+
+func (p *unresponsiveProbe) Probe(ctx context.Context, spec config.HealthSpec) error {
+	p.once.Do(func() { close(p.started) })
+	<-p.block // 永不关闭：不监听 ctx，模拟探测实现未及时响应取消
+	return errors.New("probe returned")
+}
+
+func TestSupervisorCloseNotBlockedByUnresponsiveProbe(t *testing.T) {
+	spec := supervisorTestSpec(t, "stuck-probe", "sleep")
+	spec.Health = config.HealthSpec{
+		Type:             config.HealthTCP,
+		Address:          "127.0.0.1:1",
+		InitialDelay:     time.Millisecond,
+		Interval:         time.Hour,
+		Timeout:          time.Second,
+		FailureThreshold: 1,
+	}
+	probe := &unresponsiveProbe{started: make(chan struct{}), block: make(chan struct{})}
+	s := NewProcessSupervisor(spec, nil, probe, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := s.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-probe.started:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	start := time.Now()
+	if err := s.Close(ctx); err != nil {
+		t.Fatalf("Close blocked by unresponsive probe: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Fatalf("Close took %s, want fast completion despite unresponsive probe", elapsed)
+	}
+}
+
+func TestSupervisorCloseForceKillsAfterStopFailure(t *testing.T) {
+	spec := supervisorTestSpec(t, "close-force-kill", "sleep")
+	runner := &controlledTerminateRunner{
+		base:    NewOSProcessRunner(),
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+		err:     errors.New("terminate failed"),
+		kill:    false,
+	}
+	s := NewProcessSupervisor(spec, runner, nil, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := s.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	pid := s.Snapshot().PID
+	if pid <= 0 {
+		t.Fatal("process not started")
+	}
+	stopDone := make(chan error, 1)
+	go func() { stopDone <- s.Stop(ctx) }()
+	select {
+	case <-runner.entered:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	close(runner.release)
+	if err := <-stopDone; err == nil {
+		t.Fatal("expected stop failure")
+	}
+	if snapshot := s.Snapshot(); snapshot.Phase != PhaseStopFailed {
+		t.Fatalf("phase = %s, want STOP_FAILED", snapshot.Phase)
+	}
+	if err := s.Close(ctx); err != nil {
+		t.Fatalf("Close should complete after force kill: %v", err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for model.IsPidAlive(pid) && time.Now().Before(deadline) {
+		time.Sleep(50 * time.Millisecond)
+	}
+	if model.IsPidAlive(pid) {
+		t.Fatalf("process %d still alive after Close force kill", pid)
+	}
+}
+
+func TestQuoteCmdArg(t *testing.T) {
+	cases := []struct {
+		in, want string
+	}{
+		{"plain", "\"plain\""},
+		{"has space", "\"has space\""},
+		{"a&b", "\"a&b\""},
+		{"a|b", "\"a|b\""},
+		{"a<b>c", "\"a<b>c\""},
+		{"quoted\"inside", "\"quoted^\"inside\""},
+	}
+	for _, c := range cases {
+		if got := quoteCmdArg(c.in); got != c.want {
+			t.Fatalf("quoteCmdArg(%q) = %q, want %q", c.in, got, c.want)
+		}
+	}
+}
+
 func waitSnapshot(t *testing.T, s *ProcessSupervisor, timeout time.Duration, predicate func(ProcessSnapshot) bool) ProcessSnapshot {
 	t.Helper()
 	deadline := time.Now().Add(timeout)

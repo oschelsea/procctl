@@ -128,6 +128,7 @@ var logWriter *sizeRollingWriter
 
 // SetupLogging 配置日志输出：同时输出到控制台（stderr）和文件（默认 logs/procctl.log）。
 // 控制台日志走 stderr，避免与交互式命令行的 stdout 输出互相干扰。
+// 可重复调用：每次重建写入器（重新读取环境变量），并关闭上一轮的日志文件避免句柄泄漏。
 func SetupLogging() {
 	level := slog.LevelInfo
 	switch strings.ToLower(os.Getenv("LOG_LEVEL")) {
@@ -145,6 +146,9 @@ func SetupLogging() {
 	logDir := os.Getenv("LOGGING_DIR")
 	if logDir == "" {
 		logDir = "logs"
+	}
+	if logWriter != nil {
+		_ = logWriter.Close()
 	}
 	logWriter = newSizeRollingWriter(logDir, "procctl", 32*1024*1024, 20)
 	fileHandler := slog.NewTextHandler(logWriter, opts)

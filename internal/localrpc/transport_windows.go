@@ -151,10 +151,11 @@ func dial(ctx context.Context, dataDir string) (net.Conn, error) {
 }
 
 type pipeConn struct {
-	file  *os.File
-	addr  pipeAddr
-	mu    sync.Mutex
-	timer *time.Timer
+	file   *os.File
+	addr   pipeAddr
+	mu     sync.Mutex
+	timer  *time.Timer
+	closed bool
 }
 
 func newPipeConn(handle windows.Handle, name string) *pipeConn {
@@ -167,7 +168,9 @@ func (c *pipeConn) Close() error {
 	c.mu.Lock()
 	if c.timer != nil {
 		c.timer.Stop()
+		c.timer = nil
 	}
+	c.closed = true
 	c.mu.Unlock()
 	return c.file.Close()
 }
@@ -176,6 +179,9 @@ func (c *pipeConn) RemoteAddr() net.Addr { return c.addr }
 func (c *pipeConn) SetDeadline(deadline time.Time) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.closed {
+		return net.ErrClosed
+	}
 	if c.timer != nil {
 		c.timer.Stop()
 	}
@@ -187,7 +193,16 @@ func (c *pipeConn) SetDeadline(deadline time.Time) error {
 	if delay < 0 {
 		delay = 0
 	}
-	c.timer = time.AfterFunc(delay, func() { _ = c.file.Close() })
+	c.timer = time.AfterFunc(delay, func() {
+		c.mu.Lock()
+		if c.closed {
+			c.mu.Unlock()
+			return
+		}
+		c.closed = true
+		c.mu.Unlock()
+		_ = c.file.Close()
+	})
 	return nil
 }
 func (c *pipeConn) SetReadDeadline(deadline time.Time) error  { return c.SetDeadline(deadline) }

@@ -112,7 +112,12 @@ func (w *StatusWriter) Stop() {
 	started := w.started
 	w.mu.Unlock()
 	if started {
-		<-w.doneCh
+		// 等待写入协程退出；IO 卡住时也不阻塞关闭流程
+		select {
+		case <-w.doneCh:
+		case <-time.After(5 * time.Second):
+			slog.Warn("等待状态写入协程退出超时")
+		}
 	}
 }
 

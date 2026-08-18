@@ -152,3 +152,45 @@ func TestControllerTopologyUsesPriorityAsStableTieBreaker(t *testing.T) {
 	defer cancel()
 	_ = controller.Shutdown(ctx)
 }
+
+func TestControllerWaitReadyFailsAfterBackoffGrace(t *testing.T) {
+	spec := supervisorTestSpec(t, "crash-loop", "delay_exit")
+	spec.Exec.Environment["GO_HELPER_DELAY"] = "500ms"
+	spec.Exec.Environment["GO_HELPER_EXIT_CODE"] = "1"
+	// 启用健康检查：STARTING 阶段不会直接进入 RUNNING（beginStart 在
+	// HealthDisabled 时直接置 RUNNING，会导致 waitReady 误判就绪）
+	spec.Health = config.HealthSpec{
+		Type:             config.HealthTCP,
+		Address:          "127.0.0.1:1",
+		InitialDelay:     time.Hour, // 不触发实际探测
+		Interval:         time.Hour,
+		Timeout:          time.Second,
+		FailureThreshold: 1,
+	}
+	spec.Restart.MaxAttempts = -1 // 无限重试：永不进入 FAILED
+	spec.Restart.InitialDelay = time.Second
+	spec.Restart.MaxDelay = time.Second
+	controller, err := NewController([]config.ProcessSpec{spec}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	controller.waitReadyBackoff = 300 * time.Millisecond
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := controller.StartProcess(ctx, spec.Name); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	err = controller.waitReady(ctx, spec.Name)
+	if err == nil {
+		t.Fatal("expected backoff grace error")
+	}
+	if elapsed := time.Since(start); elapsed < 250*time.Millisecond || elapsed > 3*time.Second {
+		t.Fatalf("waitReady returned after %s, want ~%s", elapsed, controller.waitReadyBackoff)
+	}
+	for _, result := range controller.Shutdown(ctx) {
+		if result.Err != nil {
+			t.Fatalf("shutdown: %v", result.Err)
+		}
+	}
+}

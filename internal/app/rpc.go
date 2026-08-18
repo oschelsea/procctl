@@ -60,13 +60,22 @@ func (rt *ControllerRuntime) handleRPC(ctx context.Context, request localrpc.Req
 			Processes:     rt.controller.Snapshots(),
 		}}
 	case "start":
+		if rt.controller.IsShuttingDown() {
+			return rpcError(fmt.Errorf("控制器正在关闭，拒绝启动新进程"))
+		}
 		return rpcError(rt.controller.StartProcess(ctx, request.Name))
 	case "stop":
 		return rpcError(rt.controller.StopProcess(ctx, request.Name))
 	case "restart":
+		if rt.controller.IsShuttingDown() {
+			return rpcError(fmt.Errorf("控制器正在关闭，拒绝重启进程"))
+		}
 		return rpcError(rt.controller.RestartProcess(ctx, request.Name))
 	case "stop-all":
-		return rpcResults(rt.controller.StopAll(ctx))
+		// 停止所有进程可能耗时较长，使用独立超时避免占用 RPC 连接预算
+		stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		defer cancel()
+		return rpcResults(rt.controller.StopAll(stopCtx))
 	case "shutdown":
 		rt.RequestShutdown("RPC")
 		return localrpc.Response{OK: true}

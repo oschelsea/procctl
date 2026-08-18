@@ -165,10 +165,20 @@ func buildSpecCommand(spec config.ProcessSpec) []string {
 		if title == "" {
 			title = spec.Name
 		}
-		result := []string{"cmd", "/c", "start", "/wait", "\"" + title + "\"", command}
-		return append(result, spec.Exec.Args...)
+		result := []string{"cmd", "/c", "start", "/wait", "\"" + title + "\"", quoteCmdArg(command)}
+		for _, arg := range spec.Exec.Args {
+			result = append(result, quoteCmdArg(arg))
+		}
+		return result
 	}
 	return append([]string{command}, spec.Exec.Args...)
+}
+
+// quoteCmdArg 为 cmd /c start 命令行中的命令/参数加引号并转义内部引号，
+// 防止参数中的 & | < > 等字符被 cmd 二次解释导致命令注入或参数解析错乱。
+// 注意：cmd 中 %VAR% 环境变量展开在引号内仍会生效，属 cmd 固有语义。
+func quoteCmdArg(arg string) string {
+	return "\"" + strings.ReplaceAll(arg, "\"", "^\"") + "\""
 }
 
 func mergeEnvironment(overrides map[string]string) []string {
@@ -197,6 +207,11 @@ func mergeEnvironment(overrides map[string]string) []string {
 	}
 	for key, value := range overrides {
 		idx := index(key)
+		if existing, ok := display[idx]; ok && existing != key {
+			// Windows 下环境变量键不区分大小写：仅大小写不同的重复键，
+			// 后写入者覆盖前者，最终结果受 map 迭代顺序影响，属配置错误。
+			slog.Warn("环境变量键仅大小写不同，后者将覆盖前者", "previous", existing, "current", key)
+		}
 		display[idx] = key
 		values[idx] = value
 	}

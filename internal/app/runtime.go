@@ -141,9 +141,13 @@ func (rt *ControllerRuntime) DoShutdown() {
 		rt.sw.SetState("STOPPING")
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
-		if err := rt.stopRPC(ctx); err != nil {
+		// RPC 停止使用独立短超时：活跃 RPC 请求（如 start 等待依赖就绪）可能
+		// 长时间占用 handler goroutine，若共用主预算会耗尽进程停止时间。
+		rpcCtx, rpcCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		if err := rt.stopRPC(rpcCtx); err != nil {
 			slog.Warn("停止本机 RPC 服务失败", "err", err)
 		}
+		rpcCancel()
 		for _, result := range rt.controller.Shutdown(ctx) {
 			if result.Err != nil {
 				slog.Error("关闭进程失败", "name", result.Name, "err", result.Err)

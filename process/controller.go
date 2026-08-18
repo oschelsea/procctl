@@ -11,6 +11,10 @@ import (
 	"procctl/config"
 )
 
+// waitReadyBackoffGrace 依赖进程持续退避重试（BACKOFF）时，waitReady 允许等待的上限；
+// 超过该时长仍无法进入 RUNNING 即视为启动失败，避免无限重试配置导致编排无限挂起。
+const waitReadyBackoffGrace = 3 * time.Minute
+
 // Controller 负责编排依赖关系和全局生命周期；单进程状态由 ProcessSupervisor 独占。
 type Controller struct {
 	opMu sync.Mutex
@@ -20,6 +24,10 @@ type Controller struct {
 	supervisors  map[string]*ProcessSupervisor
 	topo         []string
 	shuttingDown bool
+
+	// waitReadyBackoff 是 waitReady 对 BACKOFF 状态的等待上限，默认 waitReadyBackoffGrace。
+	// 独立字段便于测试调整。
+	waitReadyBackoff time.Duration
 }
 
 func NewController(specs []config.ProcessSpec, registry *PidRegistry) (*Controller, error) {
@@ -38,9 +46,10 @@ func NewController(specs []config.ProcessSpec, registry *PidRegistry) (*Controll
 		return nil, err
 	}
 	c := &Controller{
-		specs:       make(map[string]config.ProcessSpec, len(specs)),
-		supervisors: make(map[string]*ProcessSupervisor, len(specs)),
-		topo:        topo,
+		specs:            make(map[string]config.ProcessSpec, len(specs)),
+		supervisors:      make(map[string]*ProcessSupervisor, len(specs)),
+		topo:             topo,
+		waitReadyBackoff: waitReadyBackoffGrace,
 	}
 	for _, spec := range ownedSpecs {
 		c.specs[spec.Name] = spec
@@ -73,6 +82,11 @@ func (c *Controller) StartProcess(ctx context.Context, name string) error {
 	for _, current := range c.topo {
 		if !closure[current] {
 			continue
+		}
+		// 关闭流程可能在此窗口开始（RPC 请求不随 shutdown 取消），
+		// 每启动一个进程前重新检查启动闸门，避免关闭期间拉起新进程。
+		if err := c.ensureAcceptingStarts(); err != nil {
+			return err
 		}
 		spec := c.specs[current]
 		if !spec.Enabled {
@@ -169,6 +183,11 @@ func (c *Controller) StartAll(ctx context.Context) []ProcessOperationResult {
 			wg.Add(1)
 			go func(index int, processName string) {
 				defer wg.Done()
+				// 关闭流程开始后拒绝继续拉起进程
+				if err := c.ensureAcceptingStarts(); err != nil {
+					levelResults[index] = ProcessOperationResult{Name: processName, Err: err}
+					return
+				}
 				spec := c.specs[processName]
 				if !spec.Enabled {
 					levelResults[index] = ProcessOperationResult{Name: processName, Err: fmt.Errorf("进程已禁用")}
@@ -215,11 +234,27 @@ func (c *Controller) Shutdown(ctx context.Context) []ProcessOperationResult {
 	defer c.opMu.Unlock()
 	c.BeginShutdown()
 	results := c.stopAllLocked(ctx)
-	for i := len(c.topo) - 1; i >= 0; i-- {
-		name := c.topo[i]
-		if err := c.supervisors[name].Close(ctx); err != nil {
-			results = append(results, ProcessOperationResult{Name: name, Err: fmt.Errorf("关闭 supervisor: %w", err)})
+	// Close 阶段同样按依赖层并行，避免多进程串行关闭（每进程最多约 40s）耗尽总预算
+	all := make(map[string]bool, len(c.specs))
+	for name := range c.specs {
+		all[name] = true
+	}
+	levels := c.levels(all)
+	for levelIndex := len(levels) - 1; levelIndex >= 0; levelIndex-- {
+		level := levels[levelIndex]
+		levelResults := make([]ProcessOperationResult, len(level))
+		var wg sync.WaitGroup
+		for i, name := range level {
+			wg.Add(1)
+			go func(index int, processName string) {
+				defer wg.Done()
+				if err := c.supervisors[processName].Close(ctx); err != nil {
+					levelResults[index] = ProcessOperationResult{Name: processName, Err: fmt.Errorf("关闭 supervisor: %w", err)}
+				}
+			}(i, name)
 		}
+		wg.Wait()
+		results = append(results, levelResults...)
 	}
 	return results
 }
@@ -229,6 +264,14 @@ func (c *Controller) BeginShutdown() {
 	c.mu.Lock()
 	c.shuttingDown = true
 	c.mu.Unlock()
+}
+
+// IsShuttingDown 返回控制器是否已进入关闭流程（BeginShutdown 已调用）。
+// RPC 入口可据此快速拒绝 start/restart，避免关闭期间拉起新进程。
+func (c *Controller) IsShuttingDown() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.shuttingDown
 }
 
 func (c *Controller) Snapshots() []ProcessSnapshot {
@@ -277,6 +320,10 @@ func (c *Controller) stopAllLocked(ctx context.Context) []ProcessOperationResult
 }
 
 func (c *Controller) startDependencyTree(ctx context.Context, name string) error {
+	// 关闭流程开始后拒绝继续拉起依赖
+	if err := c.ensureAcceptingStarts(); err != nil {
+		return err
+	}
 	spec, ok := c.specs[name]
 	if !ok {
 		return fmt.Errorf("依赖进程不存在: %s", name)
@@ -295,6 +342,7 @@ func (c *Controller) startDependencyTree(ctx context.Context, name string) error
 func (c *Controller) waitReady(ctx context.Context, name string) error {
 	ticker := time.NewTicker(50 * time.Millisecond)
 	defer ticker.Stop()
+	var backoffSince time.Time
 	for {
 		snapshot, ok := c.Snapshot(name)
 		if !ok {
@@ -308,6 +356,18 @@ func (c *Controller) waitReady(ctx context.Context, name string) error {
 				return fmt.Errorf("%s", snapshot.LastError)
 			}
 			return fmt.Errorf("进程状态为 %s", snapshot.Phase)
+		}
+		// BACKOFF 表示进程崩溃后正在退避重试：无限重试（maxAttempts=-1）时
+		// 永不进入 FAILED，若不作限制会使依赖方与整个编排无限等待。
+		// 持续退避超过上限视为无法就绪，返回错误让编排尽快收敛。
+		if snapshot.Phase == PhaseBackoff {
+			if backoffSince.IsZero() {
+				backoffSince = time.Now()
+			} else if time.Since(backoffSince) > c.waitReadyBackoff {
+				return fmt.Errorf("进程 %s 持续退避超过 %s，视为启动失败", name, c.waitReadyBackoff)
+			}
+		} else {
+			backoffSince = time.Time{}
 		}
 		select {
 		case <-ctx.Done():

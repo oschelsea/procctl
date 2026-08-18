@@ -25,6 +25,7 @@ type dependencyFailedRequest struct {
 	reply chan error
 }
 type closeRequest struct{ reply chan struct{} }
+type forceKillRequest struct{ reply chan struct{} }
 
 type processExitEvent struct {
 	generation uint64
@@ -204,6 +205,9 @@ func (s *ProcessSupervisor) Close(ctx context.Context) error {
 	defer stopCancel()
 	if err := s.Stop(stopCtx); err != nil {
 		slog.Warn("supervisor 关闭前停止进程失败，继续关闭", "name", s.spec.Name, "err", err)
+		// 兜底：停止失败（STOP_FAILED 等）时进程可能仍存活，
+		// 强制终止进程树，避免遗留孤儿进程
+		s.forceKill(stopCtx)
 	}
 
 	// closeRequest 也使用独立 context，确保事件循环一定能收到关闭指令
@@ -269,6 +273,9 @@ func (s *ProcessSupervisor) loop() {
 				s.updatedAt = time.Now()
 				s.publish()
 			}
+		case forceKillRequest:
+			s.forceKillCurrent()
+			event.reply <- struct{}{}
 		case closeRequest:
 			s.cancelAllTimers()
 			s.cancel()
@@ -276,6 +283,37 @@ func (s *ProcessSupervisor) loop() {
 			return
 		}
 	}
+}
+
+// forceKill 通过事件循环强制终止当前实例的进程树（Stop 失败后的兜底清理）。
+// 使用独立超时，避免事件循环繁忙或 ctx 已取消时清理流程中断。
+func (s *ProcessSupervisor) forceKill(ctx context.Context) {
+	reply := make(chan struct{}, 1)
+	select {
+	case <-s.loopDone:
+		return
+	case <-ctx.Done():
+		return
+	case s.mailbox <- forceKillRequest{reply: reply}:
+	}
+	select {
+	case <-reply:
+	case <-ctx.Done():
+	}
+}
+
+// forceKillCurrent 强制终止当前实例的进程树。仅事件循环调用。
+// 进程退出确认仍以 Wait goroutine 为准；Close 的 workers.Wait 会等待其结束。
+func (s *ProcessSupervisor) forceKillCurrent() {
+	if s.handle == nil {
+		return
+	}
+	pid := s.handle.PID
+	slog.Warn("关闭流程兜底：强制终止进程", "name", s.spec.Name, "pid", pid)
+	killProcessTreeByPid(pid)
+	s.cancelHealth()
+	s.cancelTerminate()
+	s.terminateRun = false
 }
 
 func (s *ProcessSupervisor) handleWaitDependency(reply chan error) {
@@ -564,12 +602,23 @@ func (s *ProcessSupervisor) handleHealthTimer(event healthTimerEvent) {
 		return
 	}
 	s.healthTimer = nil
-	ctx, cancel := context.WithTimeout(s.rootCtx, s.spec.Health.Timeout)
+	// 探测使用独立超时 context，不挂在 rootCtx 上：即使探测实现未及时响应取消，
+	// 外层 goroutine 也会在超时后带着 ctx.Err 返回，不会阻塞 Close 的 workers.Wait。
+	ctx, cancel := context.WithTimeout(context.Background(), s.spec.Health.Timeout)
 	s.healthCancel = cancel
 	s.workers.Add(1)
 	go func(generation uint64) {
 		defer s.workers.Done()
-		err := s.prober.Probe(ctx, s.spec.Health)
+		result := make(chan error, 1)
+		go func() {
+			result <- s.prober.Probe(ctx, s.spec.Health)
+		}()
+		var err error
+		select {
+		case err = <-result:
+		case <-ctx.Done():
+			err = ctx.Err()
+		}
 		cancel()
 		s.emit(healthResultEvent{generation: generation, token: event.token, err: err})
 	}(event.generation)
