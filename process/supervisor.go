@@ -327,11 +327,15 @@ func (s *ProcessSupervisor) handleWaitDependency(reply chan error) {
 		return
 	}
 	if s.handle == nil && (s.phase == PhaseStopped || s.phase == PhaseFailed || s.phase == PhaseWaitingDependency) {
+		transitioned := s.phase != PhaseWaitingDependency
 		s.desired = DesiredUp
 		s.phase = PhaseWaitingDependency
 		s.lastError = ""
 		s.updatedAt = time.Now()
 		s.publish()
+		if transitioned {
+			slog.Info("进程正在等待依赖就绪", "name", s.spec.Name, "displayName", s.spec.DisplayName, "dependencies", s.spec.Dependencies)
+		}
 	}
 	reply <- nil
 }
@@ -342,6 +346,7 @@ func (s *ProcessSupervisor) handleDependencyFailed(request dependencyFailedReque
 		s.lastError = request.err.Error()
 		s.updatedAt = time.Now()
 		s.publish()
+		slog.Warn("进程依赖启动失败", "name", s.spec.Name, "displayName", s.spec.DisplayName, "err", request.err)
 	}
 	request.reply <- nil
 }
@@ -423,9 +428,18 @@ func (s *ProcessSupervisor) beginStart() error {
 	s.lastError = ""
 	s.updatedAt = time.Now()
 	s.publish()
+	slog.Info("准备启动进程",
+		"name", s.spec.Name,
+		"displayName", s.spec.DisplayName,
+		"generation", s.generation,
+		"command", s.spec.Exec.Command,
+		"workingDirectory", s.spec.Exec.WorkingDir,
+		"visibleConsole", s.spec.Exec.VisibleConsole,
+		"restartPolicy", s.spec.Restart.Policy)
 
 	handle, err := s.runner.Start(s.spec, s.generation)
 	if err != nil {
+		slog.Error("启动进程命令失败", "name", s.spec.Name, "displayName", s.spec.DisplayName, "generation", s.generation, "err", err)
 		s.lastError = err.Error()
 		if s.desired == DesiredUp && s.canRestart() {
 			s.scheduleBackoff()
@@ -438,14 +452,22 @@ func (s *ProcessSupervisor) beginStart() error {
 	}
 	s.handle = handle
 	s.startedAt = time.Now()
+	slog.Info("进程命令已启动", "name", s.spec.Name, "displayName", s.spec.DisplayName, "pid", handle.PID, "generation", s.generation)
 	if s.registry != nil {
 		s.registry.RecordProcess(s.spec.Name, handle.PID, s.generation, launchFingerprint(s.spec))
 	}
 	if s.spec.Health.Type == config.HealthDisabled {
 		s.phase = PhaseRunning
 		s.scheduleStableReset()
+		slog.Info("进程已进入运行状态（未配置健康检查）", "name", s.spec.Name, "displayName", s.spec.DisplayName, "pid", handle.PID)
 	} else {
 		s.scheduleHealth(s.spec.Health.InitialDelay)
+		slog.Info("等待进程健康检查",
+			"name", s.spec.Name,
+			"displayName", s.spec.DisplayName,
+			"pid", handle.PID,
+			"healthType", s.spec.Health.Type,
+			"initialDelay", s.spec.Health.InitialDelay)
 	}
 	s.updatedAt = time.Now()
 	s.publish()
@@ -469,6 +491,7 @@ func (s *ProcessSupervisor) beginTerminate() {
 	s.updatedAt = time.Now()
 	s.publish()
 	handle := s.handle
+	slog.Info("准备停止进程", "name", s.spec.Name, "displayName", s.spec.DisplayName, "pid", handle.PID, "generation", handle.Generation)
 	s.terminateSeq++
 	token := s.terminateSeq
 	timeout := s.spec.Shutdown.Timeout + s.terminateGrace
@@ -527,6 +550,7 @@ func (s *ProcessSupervisor) handleExit(event processExitEvent) {
 		return
 	}
 	expected := s.phase == PhaseStopping || s.phase == PhaseStopFailed
+	exitedPID := s.handle.PID
 	s.cancelHealth()
 	s.cancelStableTimer()
 	s.cancelTerminate()
@@ -544,6 +568,15 @@ func (s *ProcessSupervisor) handleExit(event processExitEvent) {
 		s.health = HealthUnknown
 	}
 	s.completeWaiters(&s.stopWaiters, nil)
+	if expected {
+		slog.Info("进程已停止", "name", s.spec.Name, "displayName", s.spec.DisplayName, "pid", exitedPID, "exitCode", event.exit.Code)
+	} else {
+		attrs := []any{"name", s.spec.Name, "displayName", s.spec.DisplayName, "pid", exitedPID, "exitCode", event.exit.Code}
+		if event.exit.Err != nil {
+			attrs = append(attrs, "err", event.exit.Err)
+		}
+		slog.Warn("进程意外退出", attrs...)
+	}
 
 	if s.desired == DesiredDown {
 		s.phase = PhaseStopped
@@ -575,6 +608,7 @@ func (s *ProcessSupervisor) handleExit(event processExitEvent) {
 
 	normal := event.exit.Code == 0
 	if normal && s.spec.Restart.Policy != config.RestartAlways {
+		slog.Info("进程正常退出，当前重启策略不执行重启", "name", s.spec.Name, "restartPolicy", s.spec.Restart.Policy)
 		s.desired = DesiredDown
 		s.phase = PhaseStopped
 		s.lastError = ""
@@ -657,6 +691,7 @@ func (s *ProcessSupervisor) handleHealthResult(event healthResultEvent) {
 		s.updatedAt = time.Now()
 		s.publish()
 		if wasStarting {
+			slog.Info("进程健康检查通过，已就绪", "name", s.spec.Name, "displayName", s.spec.DisplayName, "pid", s.handle.PID, "healthType", s.spec.Health.Type)
 			s.scheduleStableReset()
 		}
 		s.scheduleHealth(s.spec.Health.Interval)
@@ -666,12 +701,16 @@ func (s *ProcessSupervisor) handleHealthResult(event healthResultEvent) {
 	s.health = HealthUnknown
 	s.lastError = event.err.Error()
 	if s.healthFails < s.spec.Health.FailureThreshold {
+		if s.phase == PhaseStarting {
+			slog.Info("进程尚未就绪，将继续健康检查", "name", s.spec.Name, "pid", s.handle.PID, "attempt", s.healthFails, "threshold", s.spec.Health.FailureThreshold, "err", event.err)
+		}
 		s.updatedAt = time.Now()
 		s.publish()
 		s.scheduleHealth(s.spec.Health.Interval)
 		return
 	}
 	s.health = HealthUnhealthy
+	slog.Warn("进程健康检查连续失败", "name", s.spec.Name, "displayName", s.spec.DisplayName, "pid", s.handle.PID, "failures", s.healthFails, "err", event.err)
 	if s.spec.Restart.Policy == config.RestartNever {
 		// never 策略只报告不健康，不主动杀死仍在运行的进程，并继续探测以允许恢复。
 		s.phase = PhaseRunning
@@ -699,6 +738,7 @@ func (s *ProcessSupervisor) scheduleBackoff() {
 		s.nextRestart = time.Time{}
 		s.updatedAt = time.Now()
 		s.publish()
+		slog.Error("进程已达到重启上限", "name", s.spec.Name, "displayName", s.spec.DisplayName, "restartCount", s.restartCount, "maxAttempts", s.spec.Restart.MaxAttempts)
 		return
 	}
 	s.restartCount++
@@ -725,6 +765,7 @@ func (s *ProcessSupervisor) scheduleBackoff() {
 	token := s.restartSeq
 	s.restartTimer = time.AfterFunc(delay, func() { s.emit(restartTimerEvent{token: token}) })
 	s.publish()
+	slog.Info("已安排自动重启", "name", s.spec.Name, "displayName", s.spec.DisplayName, "restartCount", s.restartCount, "delay", delay, "nextRestartAt", s.nextRestart)
 }
 
 func (s *ProcessSupervisor) handleRestartTimer(event restartTimerEvent) {
@@ -732,6 +773,7 @@ func (s *ProcessSupervisor) handleRestartTimer(event restartTimerEvent) {
 		return
 	}
 	s.restartTimer = nil
+	slog.Info("开始执行自动重启", "name", s.spec.Name, "displayName", s.spec.DisplayName, "restartCount", s.restartCount)
 	_ = s.beginStart()
 }
 

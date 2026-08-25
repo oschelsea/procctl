@@ -12,7 +12,7 @@ import (
 
 // setupSysProcAttr 将子进程设置为新进程组的组长，
 // 以便后续通过进程组信号一次性终止整个进程树。
-func setupSysProcAttr(cmd *exec.Cmd) {
+func setupSysProcAttr(cmd *exec.Cmd, _ bool) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 }
 

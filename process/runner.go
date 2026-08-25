@@ -76,8 +76,11 @@ func (r *OSProcessRunner) Start(spec config.ProcessSpec, generation uint64) (*Pr
 	cmd := exec.Command(args[0], args[1:]...)
 	cmd.Dir = spec.Exec.WorkingDir
 	cmd.Env = mergeEnvironment(spec.Exec.Environment)
-	setupSysProcAttr(cmd)
-	closers := configureSpecOutput(cmd, spec.Output)
+	setupSysProcAttr(cmd, spec.Exec.VisibleConsole)
+	configureVisibleConsoleCommandLine(cmd, spec)
+	// 可见控制台模式由 cmd /c start 创建真实子进程控制台；外层包装进程
+	// 的输出不参与显示，避免守护进程的 NUL 句柄覆盖真实控制台输出。
+	closers := configureSpecOutput(cmd, spec.Output, spec.Exec.VisibleConsole)
 	if err := cmd.Start(); err != nil {
 		closeClosers(closers)
 		return nil, err
@@ -161,24 +164,32 @@ func waitHandleExit(ctx context.Context, handle *ProcessHandle, timeout time.Dur
 func buildSpecCommand(spec config.ProcessSpec) []string {
 	command := spec.Exec.Command
 	if spec.Exec.VisibleConsole && runtime.GOOS == "windows" {
-		title := spec.DisplayName
-		if title == "" {
-			title = spec.Name
+		// 与 Java 版保持一致：由 start 创建真实的可见控制台，/wait 让
+		// 外层 cmd 持续等待真实进程。批处理文件额外使用 cmd /c call，
+		// 确保脚本结束后窗口也退出，从而能立即触发自动重启。
+		prefix := []string{"cmd", "/d", "/c", "start", "/wait", ""}
+		if isBatchCommand(command) {
+			prefix = append(prefix, "cmd", "/d", "/c", "call")
 		}
-		result := []string{"cmd", "/c", "start", "/wait", "\"" + title + "\"", quoteCmdArg(command)}
-		for _, arg := range spec.Exec.Args {
-			result = append(result, quoteCmdArg(arg))
+		result := append(append(prefix, command), spec.Exec.Args...)
+		if isBatchCommand(command) {
+			// cmd /c call 在子进程被外部强制关闭时可能仍返回 0；
+			// 追加失败哨兵，让 on-failure 策略能识别为异常退出。
+			result = append(result, "&", "exit", "/b", "1")
 		}
 		return result
 	}
 	return append([]string{command}, spec.Exec.Args...)
 }
 
-// quoteCmdArg 为 cmd /c start 命令行中的命令/参数加引号并转义内部引号，
-// 防止参数中的 & | < > 等字符被 cmd 二次解释导致命令注入或参数解析错乱。
-// 注意：cmd 中 %VAR% 环境变量展开在引号内仍会生效，属 cmd 固有语义。
+// quoteCmdArg 为 Windows cmd 参数转义工具，供可见控制台命令行构建使用。
 func quoteCmdArg(arg string) string {
 	return "\"" + strings.ReplaceAll(arg, "\"", "^\"") + "\""
+}
+
+func isBatchCommand(command string) bool {
+	ext := strings.ToLower(filepath.Ext(strings.TrimSpace(command)))
+	return ext == ".cmd" || ext == ".bat"
 }
 
 func mergeEnvironment(overrides map[string]string) []string {
@@ -223,7 +234,14 @@ func mergeEnvironment(overrides map[string]string) []string {
 	return result
 }
 
-func configureSpecOutput(cmd *exec.Cmd, output config.OutputSpec) []io.Closer {
+func configureSpecOutput(cmd *exec.Cmd, output config.OutputSpec, visibleConsole bool) []io.Closer {
+	if visibleConsole && runtime.GOOS == "windows" {
+		// 外层 cmd 的输出按 Java 版处理为丢弃；start 创建的真实子进程
+		// 会获得自己的控制台标准句柄，startup.cmd/java 输出显示在那里。
+		cmd.Stdout = io.Discard
+		cmd.Stderr = io.Discard
+		return nil
+	}
 	if !output.Redirect {
 		cmd.Stdout = io.Discard
 		cmd.Stderr = io.Discard

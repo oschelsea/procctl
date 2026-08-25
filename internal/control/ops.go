@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -65,8 +66,10 @@ func RunStartOperation(configFile, dir string) int {
 	}
 	daemonPID := cmd.Process.Pid
 	fmt.Printf("正在启动进程控制器（PID: %d）...\n", daemonPID)
+	slog.Info("已启动后台控制器，正在等待受管进程就绪", "controllerPid", daemonPID, "configFile", configFile)
 	deadline := time.Now().Add(startWaitTimeout)
 	var last *localrpc.StatusPayload
+	progress := newStartProgressReporter()
 	for time.Now().Before(deadline) {
 		if !model.IsPidAlive(daemonPID) {
 			fmt.Fprintln(os.Stderr, "错误：控制器进程已退出，请查看日志")
@@ -75,6 +78,7 @@ func RunStartOperation(configFile, dir string) int {
 		response, err := rpcCall(dir, "status", "", time.Second)
 		if err == nil && response.OK && response.Status != nil {
 			last = response.Status
+			progress.Report(last)
 			if last.State != "STARTING" {
 				fmt.Println("进程控制器已启动")
 				printStatusTable(last)
@@ -90,6 +94,91 @@ func RunStartOperation(configFile, dir string) int {
 	}
 	fmt.Fprintln(os.Stderr, "错误：等待控制器 RPC 就绪超时")
 	return 1
+}
+
+type startProgressReporter struct {
+	connected bool
+	states    map[string]string
+}
+
+func newStartProgressReporter() *startProgressReporter {
+	return &startProgressReporter{states: make(map[string]string)}
+}
+
+// Report 只输出状态发生变化的进程，避免 RPC 轮询和健康检查产生重复日志。
+func (r *startProgressReporter) Report(st *localrpc.StatusPayload) {
+	if !r.connected {
+		r.connected = true
+		enabled := 0
+		for _, snapshot := range st.Processes {
+			if snapshot.Enabled {
+				enabled++
+			}
+		}
+		slog.Info("已连接进程控制器", "controllerPid", st.ControllerPID, "configured", len(st.Processes), "enabled", enabled)
+	}
+	changed := false
+	ready := 0
+	failed := 0
+	total := 0
+	for _, snapshot := range st.Processes {
+		if !snapshot.Enabled {
+			continue
+		}
+		total++
+		if snapshot.Ready() {
+			ready++
+		}
+		if snapshot.Phase == process.PhaseFailed || snapshot.Phase == process.PhaseStopFailed {
+			failed++
+		}
+		signature := fmt.Sprintf("%s|%s|%s|%d|%d|%d|%s", snapshot.Phase, snapshot.Health, snapshot.DesiredState, snapshot.PID, snapshot.Generation, snapshot.RestartCount, snapshot.LastError)
+		if r.states[snapshot.Name] == signature {
+			continue
+		}
+		r.states[snapshot.Name] = signature
+		changed = true
+		logStartProcessState(snapshot)
+	}
+	if changed {
+		slog.Info("启动进度", "ready", ready, "total", total, "pending", total-ready-failed, "failed", failed)
+	}
+}
+
+func logStartProcessState(snapshot process.ProcessSnapshot) {
+	attrs := []any{
+		"name", snapshot.Name,
+		"displayName", snapshot.DisplayName,
+		"phase", snapshot.Phase,
+		"health", snapshot.Health,
+		"pid", snapshot.PID,
+		"restarts", snapshot.RestartCount,
+	}
+	if snapshot.LastError != "" {
+		attrs = append(attrs, "err", snapshot.LastError)
+	}
+	switch snapshot.Phase {
+	case process.PhaseStopped:
+		slog.Info("进程等待启动调度", attrs...)
+	case process.PhaseWaitingDependency:
+		slog.Info("进程正在等待依赖", attrs...)
+	case process.PhaseStarting:
+		slog.Info("进程正在启动", attrs...)
+	case process.PhaseRunning:
+		if snapshot.Ready() {
+			slog.Info("进程已就绪", attrs...)
+		} else {
+			slog.Info("进程已运行，等待健康检查", attrs...)
+		}
+	case process.PhaseBackoff:
+		slog.Warn("进程启动失败，等待自动重试", attrs...)
+	case process.PhaseFailed, process.PhaseStopFailed:
+		slog.Error("进程启动失败", attrs...)
+	case process.PhaseStopping:
+		slog.Info("进程正在停止", attrs...)
+	default:
+		slog.Info("进程状态更新", attrs...)
+	}
 }
 
 func RunStopOperation(configFile, dir string, force bool) int {

@@ -106,9 +106,19 @@ func (rt *ControllerRuntime) StartProcesses() {
 	rt.startOnce.Do(func() {
 		close(rt.startBegan)
 		defer close(rt.startDone)
+		snapshots := rt.controller.Snapshots()
+		enabled := 0
+		for _, snapshot := range snapshots {
+			if snapshot.Enabled {
+				enabled++
+			}
+		}
+		slog.Info("开始启动受管进程", "configured", len(snapshots), "enabled", enabled)
 		results := rt.controller.StartAll(rt.startCtx)
+		failed := 0
 		for _, result := range results {
 			if result.Err != nil {
+				failed++
 				slog.Error("启动进程失败", "name", result.Name, "err", result.Err)
 			}
 		}
@@ -116,6 +126,7 @@ func (rt *ControllerRuntime) StartProcesses() {
 			return
 		}
 		rt.sw.SetState("RUNNING")
+		slog.Info("进程启动编排完成", "total", len(results), "succeeded", len(results)-failed, "failed", failed)
 		go func() {
 			defer recoverPanic("状态报告")
 			reportStatusLoop(rt.controller, rt.reportStopCh)

@@ -17,15 +17,22 @@ import (
 	"procctl/model"
 )
 
-// detachedProcess 即 Windows DETACHED_PROCESS 创建标志，使子进程脱离当前控制台。
-const detachedProcess = 0x00000008
+const (
+	// detachedProcess 即 Windows DETACHED_PROCESS 创建标志。可见窗口由
+	// cmd 的 start 命令创建，外层包装进程不应再创建一个空窗口。
+	detachedProcess = 0x00000008
+	// createNoWindow 即 Windows CREATE_NO_WINDOW 创建标志。
+	createNoWindow = 0x08000000
+)
 
-// setupSysProcAttr 使子进程脱离控制器的控制台（DETACHED_PROCESS），
-// 避免用户在控制器控制台按下 Ctrl+C 时信号被直接广播给所有被管子进程，
-// 与 Unix 下 Setpgid 的隔离行为保持一致。
-// 可见控制台模式不受影响：cmd /c start 会为真实子进程创建新的控制台窗口。
-func setupSysProcAttr(cmd *exec.Cmd) {
-	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: detachedProcess}
+// setupSysProcAttr 根据配置决定是否为控制台程序创建独立的可见窗口。
+// 不可见模式显式禁用窗口，避免 Windows Terminal 创建额外标签页。
+func setupSysProcAttr(cmd *exec.Cmd, visibleConsole bool) {
+	if visibleConsole {
+		cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: detachedProcess}
+		return
+	}
+	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: createNoWindow, HideWindow: true}
 }
 
 // killProcessTree 先尝试优雅终止，超时后强制终止进程树。
