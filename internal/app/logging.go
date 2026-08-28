@@ -140,7 +140,9 @@ func SetupLogging() {
 		level = slog.LevelError
 	}
 	opts := &slog.HandlerOptions{Level: level}
-	consoleHandler := slog.NewTextHandler(os.Stderr, opts)
+	// Windows 控制台启用 ANSI 后，仅控制台 stderr 日志着色；文件日志始终保持纯文本。
+	consoleWriter := newANSIColorWriter(os.Stderr, enableConsoleColor(os.Stderr))
+	consoleHandler := slog.NewTextHandler(consoleWriter, opts)
 
 	// 日志目录由环境变量 LOGGING_DIR 指定，默认为 logs。
 	logDir := os.Getenv("LOGGING_DIR")
