@@ -308,6 +308,7 @@ func (s *ProcessSupervisor) forceKill(ctx context.Context) {
 }
 
 // forceKillCurrent 强制终止当前实例的进程树。仅事件循环调用。
+// 强杀操作通过 worker goroutine 异步执行，避免同步阻塞事件循环；
 // 进程退出确认仍以 Wait goroutine 为准；Close 的 workers.Wait 会等待其结束。
 func (s *ProcessSupervisor) forceKillCurrent() {
 	if s.handle == nil {
@@ -315,10 +316,14 @@ func (s *ProcessSupervisor) forceKillCurrent() {
 	}
 	pid := s.handle.PID
 	slog.Warn("关闭流程兜底：强制终止进程", "name", s.spec.Name, "pid", pid)
-	killProcessTreeByPid(pid)
 	s.cancelHealth()
 	s.cancelTerminate()
 	s.terminateRun = false
+	s.workers.Add(1)
+	go func(targetPID int) {
+		defer s.workers.Done()
+		killProcessTreeByPid(targetPID)
+	}(pid)
 }
 
 func (s *ProcessSupervisor) handleWaitDependency(reply chan error) {
@@ -361,6 +366,7 @@ func (s *ProcessSupervisor) handleStart(reply chan error) {
 	s.autoRestart = false
 	s.cancelRestartTimer()
 	s.restartCount = 0
+	s.failWaiters(&s.restartWaiters, ErrOperationSuperseded)
 
 	switch s.phase {
 	case PhaseRunning, PhaseStarting:
@@ -405,6 +411,7 @@ func (s *ProcessSupervisor) handleRestart(reply chan error) {
 	s.restartCount = 0
 	s.cancelRestartTimer()
 	s.cancelHealth()
+	s.failWaiters(&s.startWaiters, ErrOperationSuperseded)
 	if s.handle == nil {
 		reply <- s.beginStart()
 		return
@@ -526,6 +533,7 @@ func (s *ProcessSupervisor) handleTerminateResult(event terminateResultEvent) {
 	s.publish()
 	s.failWaiters(&s.stopWaiters, event.err)
 	s.failWaiters(&s.restartWaiters, event.err)
+	s.failWaiters(&s.startWaiters, event.err)
 }
 
 func (s *ProcessSupervisor) handleTerminateTimeout(event terminateTimeoutEvent) {
@@ -543,6 +551,7 @@ func (s *ProcessSupervisor) handleTerminateTimeout(event terminateTimeoutEvent) 
 	s.publish()
 	s.failWaiters(&s.stopWaiters, err)
 	s.failWaiters(&s.restartWaiters, err)
+	s.failWaiters(&s.startWaiters, err)
 }
 
 func (s *ProcessSupervisor) handleExit(event processExitEvent) {

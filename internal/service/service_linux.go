@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 )
 
 // RunService 非 Windows 平台不提供 Windows 服务模式；systemd 直接使用 --daemon 作为前台入口。
@@ -49,9 +50,25 @@ func RunInstallOperation(configFile, workdir string) int {
 		fmt.Fprintln(os.Stderr, "错误：无法定位当前可执行文件:", err)
 		return 1
 	}
+	if dirInfo, statErr := os.Stat(absDir); statErr != nil || !dirInfo.IsDir() {
+		fmt.Fprintln(os.Stderr, "错误：产品目录不存在或不是目录:", absDir)
+		return 1
+	}
+	if cfgInfo, statErr := os.Stat(absConfig); statErr != nil || cfgInfo.IsDir() {
+		fmt.Fprintln(os.Stderr, "错误：配置文件不存在或不是有效文件:", absConfig)
+		return 1
+	}
+	if strings.ContainsAny(absDir, "\r\n") || strings.ContainsAny(absConfig, "\r\n") || strings.ContainsAny(exe, "\r\n") {
+		fmt.Fprintln(os.Stderr, "错误：路径中不能包含换行符")
+		return 1
+	}
 
 	serviceName := productServiceName(absDir)
 	unitPath := filepath.Join("/etc/systemd/system", serviceName+".service")
+	if _, err := os.Lstat(unitPath); err == nil {
+		fmt.Printf("服务已存在: %s\n", serviceName)
+		return 1
+	}
 	unit := fmt.Sprintf(`[Unit]
 Description=procctl product controller: %s
 After=network.target
@@ -59,7 +76,7 @@ After=network.target
 [Service]
 Type=simple
 WorkingDirectory=%s
-ExecStart=%q %q --daemon
+ExecStart=%s %s --daemon
 Restart=on-failure
 RestartSec=5
 # 日志：控制器日志写入 logs/procctl.log；标准输出/错误由 systemd 收集到 journald
@@ -68,7 +85,7 @@ StandardError=journal
 
 [Install]
 WantedBy=multi-user.target
-`, absDir, absDir, exe, absConfig)
+`, escapeSystemdSpecifier(absDir), escapeSystemdSpecifier(absDir), quoteSystemdExecArg(exe), quoteSystemdExecArg(absConfig))
 
 	if err := os.WriteFile(unitPath, []byte(unit), 0644); err != nil {
 		fmt.Fprintln(os.Stderr, "错误：写入 systemd unit 失败（需要 root 权限）:", err)
@@ -129,4 +146,17 @@ func RunUninstallOperation(workdir string) int {
 
 	fmt.Printf("已卸载开机自启服务: %s\n", serviceName)
 	return 0
+}
+
+// escapeSystemdSpecifier 将 systemd unit 值中的 "%" 转义为 "%%"，避免触发 specifier 展开。
+func escapeSystemdSpecifier(value string) string {
+	return strings.ReplaceAll(value, "%", "%%")
+}
+
+// quoteSystemdExecArg 为 systemd ExecStart 参数转义反斜杠、双引号和百分号。
+func quoteSystemdExecArg(arg string) string {
+	escaped := strings.ReplaceAll(arg, `\`, `\\`)
+	escaped = strings.ReplaceAll(escaped, `"`, `\"`)
+	escaped = escapeSystemdSpecifier(escaped)
+	return `"` + escaped + `"`
 }

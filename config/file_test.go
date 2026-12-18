@@ -1,6 +1,7 @@
 package config
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -118,6 +119,9 @@ func TestLoadRejectsInvalidRuntimeBounds(t *testing.T) {
 		{name: "health type", extra: "health:\n      type: process\n      address: 127.0.0.1:80"},
 		{name: "health interval", extra: "health:\n      type: tcp\n      address: 127.0.0.1:80\n      interval: 0"},
 		{name: "shutdown timeout", extra: "shutdown:\n      timeout: 0"},
+		{name: "initialDelay exceeds maxDelay", extra: "restart:\n      initialDelay: 10s\n      maxDelay: 5s"},
+		{name: "http health empty host", extra: "health:\n      type: http\n      address: ':8080'"},
+		{name: "blank cleanup keyword", extra: "cleanup:\n      commandLineKeywords: ['   ']"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -151,5 +155,36 @@ func TestRepositoryExampleConfigLoads(t *testing.T) {
 	}
 	if cfg.Version != CurrentVersion || len(cfg.Specs) == 0 {
 		t.Fatalf("unexpected example config: version=%d specs=%d", cfg.Version, len(cfg.Specs))
+	}
+}
+
+func TestWorkingDirectoryLatestSemanticVersionAndAbsoluteCommand(t *testing.T) {
+	base := t.TempDir()
+	verDir := filepath.Join(base, "app-2.3.0")
+	if err := os.MkdirAll(verDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	absCmd := filepath.Join(t.TempDir(), "tool.exe")
+	if err := os.WriteFile(absCmd, []byte("x"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	content := `
+version: 2
+processes:
+  - name: api
+    exec:
+      command: ` + absCmd + `
+      workingDirectory: app-${LATEST_SEMANTIC_VERSION}
+`
+	cfg, err := NewConfigLoader().loadConfigAt(content, base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := cfg.Specs[0]
+	if spec.Exec.WorkingDir != verDir {
+		t.Fatalf("workingDir = %q, want %q", spec.Exec.WorkingDir, verDir)
+	}
+	if spec.Exec.Command != absCmd {
+		t.Fatalf("command = %q, want %q", spec.Exec.Command, absCmd)
 	}
 }

@@ -56,13 +56,41 @@ func parseArgs(args []string) (*options, error) {
 			if i >= len(args) {
 				return nil, fmt.Errorf("--config 需要一个配置文件参数")
 			}
+			if opts.configExplicit {
+				return nil, fmt.Errorf("重复指定配置文件: %s", args[i])
+			}
 			opts.configFile = args[i]
 			opts.configExplicit = true
 		case "start", "stop", "status", "restart", "install", "uninstall":
+			if opts.operation != "" {
+				return nil, fmt.Errorf("不能同时指定多个操作: %s 与 %s", opts.operation, arg)
+			}
 			opts.operation = arg
 		default:
+			if strings.HasPrefix(arg, "--workdir=") {
+				opts.workdir = strings.TrimPrefix(arg, "--workdir=")
+				if opts.workdir == "" {
+					return nil, fmt.Errorf("--workdir 需要一个路径参数")
+				}
+				continue
+			}
+			if strings.HasPrefix(arg, "--config=") {
+				val := strings.TrimPrefix(arg, "--config=")
+				if val == "" {
+					return nil, fmt.Errorf("--config 需要一个配置文件参数")
+				}
+				if opts.configExplicit {
+					return nil, fmt.Errorf("重复指定配置文件: %s", val)
+				}
+				opts.configFile = val
+				opts.configExplicit = true
+				continue
+			}
 			if strings.HasPrefix(arg, "-") {
 				return nil, fmt.Errorf("未知参数: %s", arg)
+			}
+			if opts.configExplicit {
+				return nil, fmt.Errorf("多余的位置参数: %s", arg)
 			}
 			opts.configFile = arg
 			opts.configExplicit = true
@@ -113,6 +141,9 @@ func main() {
 				os.Exit(1)
 			}
 		}
+		if !opts.configExplicit {
+			opts.configFile = resolveDefaultConfigFile()
+		}
 		app.SetupLogging()
 		os.Exit(service.RunService(opts.configFile, opts.workdir))
 	}
@@ -145,7 +176,7 @@ func main() {
 	case "uninstall":
 		os.Exit(service.RunUninstallOperation(opts.workdir))
 	default:
-		app.RunController(opts.configFile, opts.daemonMode, dir)
+		os.Exit(app.RunController(opts.configFile, opts.daemonMode, dir))
 	}
 }
 

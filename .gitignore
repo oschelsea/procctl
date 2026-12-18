@@ -9,6 +9,9 @@ logs/
 # 运行数据（锁文件等）
 data/
 
+# 临时文件
+temp/
+
 # IDE
 .idea/
 .vscode/

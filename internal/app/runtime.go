@@ -32,23 +32,27 @@ const (
 	StatusFileName = "status.json"
 )
 
-// RunController 以交互模式或前台守护模式运行控制器（持有实例锁）。
-func RunController(configFile string, daemonMode bool, dir string) {
+// RunController 以交互模式或前台守护模式运行控制器（持有实例锁），返回进程退出码。
+func RunController(configFile string, daemonMode bool, dir string) int {
 	lock := flock.New(filepath.Join(dir, LockFileName))
 	locked, err := lock.TryLock()
 	if err != nil {
 		slog.Error("获取进程锁失败", "err", err)
 		fmt.Fprintf(os.Stderr, "错误：获取进程锁失败: %v\n", err)
-		os.Exit(1)
+		return 1
 	}
 	if !locked {
 		slog.Error("无法获取进程锁，当前目录下已有进程控制器实例在运行")
 		fmt.Fprintln(os.Stderr, "错误：当前目录下已有进程控制器实例在运行，请先关闭后再启动（清理操作同理）")
-		os.Exit(1)
+		return 1
 	}
-	defer func() { _ = lock.Unlock() }()
+	var unlockOnce sync.Once
+	unlock := func() {
+		unlockOnce.Do(func() { _ = lock.Unlock() })
+	}
+	defer unlock()
 
-	start(configFile, daemonMode, dir)
+	return start(configFile, daemonMode, dir, unlock)
 }
 
 // ControllerRuntime 控制器运行期资源与优雅关闭逻辑。
@@ -122,7 +126,7 @@ func (rt *ControllerRuntime) StartProcesses() {
 				slog.Error("启动进程失败", "name", result.Name, "err", result.Err)
 			}
 		}
-		if rt.startCtx.Err() != nil {
+		if rt.startCtx.Err() != nil || rt.controller.IsShuttingDown() {
 			return
 		}
 		rt.sw.SetState("RUNNING")
@@ -170,14 +174,14 @@ func (rt *ControllerRuntime) DoShutdown() {
 }
 
 // start 组装信号处理、本机 RPC 与交互式 Shell 的运行流程。
-func start(configFile string, daemonMode bool, dir string) {
+func start(configFile string, daemonMode bool, dir string, unlock func()) int {
 	defer recoverPanic("控制器主流程")
 
 	rt, err := NewControllerRuntime(configFile, dir)
 	if err != nil {
 		slog.Error("启动进程控制器失败", "err", err)
 		fmt.Fprintf(os.Stderr, "错误：启动进程控制器失败: %v\n", err)
-		os.Exit(1)
+		return 1
 	}
 
 	// 信号处理：第一个信号触发优雅退出；再次收到信号则强制退出
@@ -198,6 +202,9 @@ func start(configFile string, daemonMode bool, dir string) {
 			return
 		}
 		rt.DoShutdown()
+		if unlock != nil {
+			unlock()
+		}
 		os.Exit(0)
 	}()
 
@@ -205,7 +212,7 @@ func start(configFile string, daemonMode bool, dir string) {
 		if err := rt.StartRPC(dir); err != nil {
 			slog.Error("启动本机 RPC 服务失败", "err", err)
 			rt.DoShutdown()
-			return
+			return 1
 		}
 	}
 
@@ -216,12 +223,13 @@ func start(configFile string, daemonMode bool, dir string) {
 		reason := <-rt.ShutdownRequests()
 		slog.Info(fmt.Sprintf("开始优雅关闭（触发: %s）", reason))
 		rt.DoShutdown()
-		return
+		return 0
 	}
 
 	shell := cli.NewShell(rt.controller)
 	shell.Run()
 	rt.DoShutdown()
+	return 0
 }
 
 // LoadConfig 加载控制器配置文件。

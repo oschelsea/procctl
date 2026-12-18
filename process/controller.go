@@ -83,6 +83,7 @@ func (c *Controller) StartProcess(ctx context.Context, name string) error {
 		// 关闭流程可能在此窗口开始（RPC 请求不随 shutdown 取消），
 		// 每启动一个进程前重新检查启动闸门，避免关闭期间拉起新进程。
 		if err := c.ensureAcceptingStarts(); err != nil {
+			c.notifyDependencyFailed(name, err)
 			return err
 		}
 		spec := c.specs[current]
@@ -124,8 +125,9 @@ func (c *Controller) RestartProcess(ctx context.Context, name string) error {
 		return fmt.Errorf("进程 %s 已禁用", name)
 	}
 
+	visited := make(map[string]bool, len(c.specs))
 	for _, dependency := range spec.Dependencies {
-		if err := c.startDependencyTree(ctx, dependency); err != nil {
+		if err := c.startDependencyTree(ctx, dependency, visited); err != nil {
 			return err
 		}
 	}
@@ -238,7 +240,11 @@ func (c *Controller) Shutdown(ctx context.Context) []ProcessOperationResult {
 			}(i, name)
 		}
 		wg.Wait()
-		results = append(results, levelResults...)
+		for _, res := range levelResults {
+			if res.Err != nil {
+				results = append(results, res)
+			}
+		}
 	}
 	return results
 }
@@ -298,12 +304,20 @@ func (c *Controller) stopAllLocked(ctx context.Context) []ProcessOperationResult
 			}(i, name)
 		}
 		wg.Wait()
-		results = append(results, levelResults...)
+		for _, res := range levelResults {
+			if res.Err != nil {
+				results = append(results, res)
+			}
+		}
 	}
 	return results
 }
 
-func (c *Controller) startDependencyTree(ctx context.Context, name string) error {
+func (c *Controller) startDependencyTree(ctx context.Context, name string, visited map[string]bool) error {
+	if visited[name] {
+		return nil
+	}
+	visited[name] = true
 	// 关闭流程开始后拒绝继续拉起依赖
 	if err := c.ensureAcceptingStarts(); err != nil {
 		return err
@@ -312,8 +326,11 @@ func (c *Controller) startDependencyTree(ctx context.Context, name string) error
 	if !ok {
 		return fmt.Errorf("依赖进程不存在: %s", name)
 	}
+	if !spec.Enabled {
+		return fmt.Errorf("依赖进程 %s 已禁用", name)
+	}
 	for _, dependency := range spec.Dependencies {
-		if err := c.startDependencyTree(ctx, dependency); err != nil {
+		if err := c.startDependencyTree(ctx, dependency, visited); err != nil {
 			return err
 		}
 	}
@@ -359,15 +376,13 @@ func (c *Controller) waitReady(ctx context.Context, name string) error {
 		}
 		// BACKOFF 表示进程崩溃后正在退避重试：无限重试（maxAttempts=-1）时
 		// 永不进入 FAILED，若不作限制会使依赖方与整个编排无限等待。
-		// 持续退避超过上限视为无法就绪，返回错误让编排尽快收敛。
-		if snapshot.Phase == PhaseBackoff {
-			if backoffSince.IsZero() {
-				backoffSince = time.Now()
-			} else if time.Since(backoffSince) > c.waitReadyBackoff {
-				return fmt.Errorf("进程 %s 持续退避超过 %s，视为启动失败", name, c.waitReadyBackoff)
-			}
-		} else {
-			backoffSince = time.Time{}
+		// 首次进入 BACKOFF 后即开始累计等待时长（不因短暂切回 STARTING 重置），
+		// 持续无法就绪超过上限即返回错误让编排收敛。
+		if snapshot.Phase == PhaseBackoff && backoffSince.IsZero() {
+			backoffSince = time.Now()
+		}
+		if !backoffSince.IsZero() && time.Since(backoffSince) > c.waitReadyBackoff {
+			return fmt.Errorf("进程 %s 持续退避超过 %s，视为启动失败", name, c.waitReadyBackoff)
 		}
 		select {
 		case <-ctx.Done():

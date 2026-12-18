@@ -88,3 +88,30 @@ func TestFindProcessesByKeywordsExcludesCurrentProcess(t *testing.T) {
 		}
 	}
 }
+
+func TestFindProcessesByKeywordsIgnoresBlankKeywords(t *testing.T) {
+	if pids := NewProcessCleaner(nil).findProcessesByKeywords([]string{"", "   "}); len(pids) != 0 {
+		t.Fatalf("blank keywords matched processes: %v", pids)
+	}
+}
+
+func TestCleanupSkipsPortScanWhenHealthDisabled(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+
+	NewProcessCleaner(nil).CleanupSpecs([]config.ProcessSpec{{
+		Name:    "disabled-health",
+		Enabled: true,
+		Health:  config.HealthSpec{Type: config.HealthDisabled, Address: listener.Addr().String()},
+		Cleanup: config.CleanupSpec{ByPort: true},
+		Shutdown: config.ShutdownSpec{
+			Timeout: 50 * time.Millisecond,
+		},
+	}})
+	if !model.IsPidAlive(os.Getpid()) {
+		t.Fatal("HealthDisabled process should not trigger port cleanup")
+	}
+}

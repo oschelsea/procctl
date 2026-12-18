@@ -568,12 +568,153 @@ func TestQuoteCmdArg(t *testing.T) {
 		{"a&b", "\"a&b\""},
 		{"a|b", "\"a|b\""},
 		{"a<b>c", "\"a<b>c\""},
-		{"quoted\"inside", "\"quoted^\"inside\""},
+		{"quoted\"inside", "\"quoted\"\"inside\""},
+		{"a\"&calc", "\"a\"\"&calc\""},
+		{"%USERPROFILE%", "\"\"^%\"USERPROFILE\"^%\"\""},
+		{"line1\r\nline2", "\"line1line2\""},
 	}
 	for _, c := range cases {
 		if got := quoteCmdArg(c.in); got != c.want {
 			t.Fatalf("quoteCmdArg(%q) = %q, want %q", c.in, got, c.want)
 		}
+	}
+}
+
+func TestSupervisorStartWaiterWakesOnStopFailed(t *testing.T) {
+	spec := supervisorTestSpec(t, "waiter-stop-failed", "sleep")
+	runner := &controlledTerminateRunner{
+		base:    NewOSProcessRunner(),
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+		err:     errors.New("terminate failed"),
+	}
+	s := NewProcessSupervisor(spec, runner, nil, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := s.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	stopErr := make(chan error, 1)
+	go func() { stopErr <- s.Stop(ctx) }()
+	<-runner.entered
+
+	startErr := make(chan error, 1)
+	go func() { startErr <- s.Start(ctx) }()
+	time.Sleep(50 * time.Millisecond)
+	close(runner.release)
+
+	if err := <-stopErr; err == nil {
+		t.Fatal("expected stop failure")
+	}
+	select {
+	case err := <-startErr:
+		if err == nil {
+			t.Fatal("expected queued start waiter to fail when stop failed")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("queued start waiter leaked and timed out")
+	}
+	if err := s.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSupervisorStartSupersedesRestartWaiter(t *testing.T) {
+	spec := supervisorTestSpec(t, "start-supersedes-restart", "sleep")
+	spec.Restart.Policy = config.RestartNever
+	runner := &controlledTerminateRunner{
+		base:    NewOSProcessRunner(),
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+		kill:    true,
+	}
+	s := NewProcessSupervisor(spec, runner, nil, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := s.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	restartErr := make(chan error, 1)
+	go func() { restartErr <- s.Restart(ctx) }()
+	<-runner.entered
+
+	startErr := make(chan error, 1)
+	go func() { startErr <- s.Start(ctx) }()
+	time.Sleep(50 * time.Millisecond)
+	close(runner.release)
+
+	select {
+	case err := <-restartErr:
+		if !errors.Is(err, ErrOperationSuperseded) {
+			t.Fatalf("restart err = %v, want ErrOperationSuperseded", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("restart waiter leaked")
+	}
+	select {
+	case err := <-startErr:
+		if err != nil {
+			t.Fatalf("start err = %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("start waiter leaked")
+	}
+	if err := s.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSupervisorRestartSupersedesStartWaiter(t *testing.T) {
+	spec := supervisorTestSpec(t, "restart-supersedes-start", "sleep")
+	spec.Restart.Policy = config.RestartNever
+	runner := &controlledTerminateRunner{
+		base:    NewOSProcessRunner(),
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+		kill:    true,
+	}
+	s := NewProcessSupervisor(spec, runner, nil, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := s.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	stopErr := make(chan error, 1)
+	go func() { stopErr <- s.Stop(ctx) }()
+	<-runner.entered
+
+	startErr := make(chan error, 1)
+	go func() { startErr <- s.Start(ctx) }()
+	time.Sleep(50 * time.Millisecond)
+
+	restartErr := make(chan error, 1)
+	go func() { restartErr <- s.Restart(ctx) }()
+	time.Sleep(50 * time.Millisecond)
+	close(runner.release)
+
+	if err := <-stopErr; err != nil {
+		t.Fatalf("stop err = %v", err)
+	}
+	select {
+	case err := <-startErr:
+		if !errors.Is(err, ErrOperationSuperseded) {
+			t.Fatalf("start err = %v, want ErrOperationSuperseded", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("start waiter leaked")
+	}
+	select {
+	case err := <-restartErr:
+		if err != nil {
+			t.Fatalf("restart err = %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("restart waiter leaked")
+	}
+	if err := s.Close(ctx); err != nil {
+		t.Fatal(err)
 	}
 }
 

@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -17,21 +18,32 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-func pipePath(dataDir string) string {
-	abs, _ := filepath.Abs(dataDir)
+func pipePath(dataDir string) (string, error) {
+	abs, err := filepath.Abs(dataDir)
+	if err != nil {
+		return "", fmt.Errorf("解析 RPC 数据目录路径失败: %w", err)
+	}
 	sum := sha256.Sum256([]byte(strings.ToLower(filepath.Clean(abs))))
-	return fmt.Sprintf(`\\.\pipe\procctl-%x`, sum[:8])
+	return fmt.Sprintf(`\\.\pipe\procctl-%x`, sum[:8]), nil
 }
 
 type pipeListener struct {
-	name   string
-	sa     *windows.SecurityAttributes
-	mu     sync.Mutex
-	closed bool
-	active windows.Handle
+	name           string
+	sa             *windows.SecurityAttributes
+	closeEvent     windows.Handle
+	mu             sync.Mutex
+	closed         bool
+	firstHandle    windows.Handle
+	acceptWg       sync.WaitGroup
+	closeOnce      sync.Once
+	closeEventOnce sync.Once
 }
 
 func listen(dataDir string) (net.Listener, func(), error) {
+	name, err := pipePath(dataDir)
+	if err != nil {
+		return nil, nil, err
+	}
 	sd, err := windows.SecurityDescriptorFromString("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)")
 	if err != nil {
 		return nil, nil, err
@@ -40,8 +52,43 @@ func listen(dataDir string) (net.Listener, func(), error) {
 		Length:             uint32(unsafe.Sizeof(windows.SecurityAttributes{})),
 		SecurityDescriptor: sd,
 	}
-	listener := &pipeListener{name: pipePath(dataDir), sa: sa, active: windows.InvalidHandle}
-	return listener, func() {}, nil
+	firstHandle, err := createNamedPipeInstance(name, sa, true)
+	if err != nil {
+		return nil, nil, fmt.Errorf("创建本机 RPC 管道失败（可能已有活动实例在运行）: %w", err)
+	}
+	closeEvent, err := windows.CreateEvent(nil, 1, 0, nil)
+	if err != nil {
+		_ = windows.CloseHandle(firstHandle)
+		return nil, nil, fmt.Errorf("创建 RPC 关闭事件失败: %w", err)
+	}
+	listener := &pipeListener{
+		name:        name,
+		sa:          sa,
+		closeEvent:  closeEvent,
+		firstHandle: firstHandle,
+	}
+	return listener, func() { _ = listener.Close() }, nil
+}
+
+func createNamedPipeInstance(name string, sa *windows.SecurityAttributes, first bool) (windows.Handle, error) {
+	namePtr, err := windows.UTF16PtrFromString(name)
+	if err != nil {
+		return windows.InvalidHandle, err
+	}
+	openMode := uint32(windows.PIPE_ACCESS_DUPLEX | windows.FILE_FLAG_OVERLAPPED)
+	if first {
+		openMode |= windows.FILE_FLAG_FIRST_PIPE_INSTANCE
+	}
+	return windows.CreateNamedPipe(
+		namePtr,
+		openMode,
+		windows.PIPE_TYPE_BYTE|windows.PIPE_READMODE_BYTE|windows.PIPE_WAIT,
+		255,
+		64*1024,
+		64*1024,
+		0,
+		sa,
+	)
 }
 
 func (l *pipeListener) Accept() (net.Conn, error) {
@@ -50,78 +97,108 @@ func (l *pipeListener) Accept() (net.Conn, error) {
 		l.mu.Unlock()
 		return nil, net.ErrClosed
 	}
-	name, err := windows.UTF16PtrFromString(l.name)
-	if err != nil {
-		l.mu.Unlock()
-		return nil, err
-	}
-	handle, err := windows.CreateNamedPipe(
-		name,
-		windows.PIPE_ACCESS_DUPLEX,
-		windows.PIPE_TYPE_BYTE|windows.PIPE_READMODE_BYTE|windows.PIPE_WAIT,
-		255,
-		64*1024,
-		64*1024,
-		0,
-		l.sa,
-	)
-	if err != nil {
-		l.mu.Unlock()
-		return nil, err
-	}
-	l.active = handle
+	l.acceptWg.Add(1)
+	handle := l.firstHandle
+	l.firstHandle = windows.InvalidHandle
 	l.mu.Unlock()
+	defer l.acceptWg.Done()
 
-	err = windows.ConnectNamedPipe(handle, nil)
-	if err != nil && err != windows.ERROR_PIPE_CONNECTED {
-		_ = windows.CloseHandle(handle)
-		l.clearActive(handle)
-		return nil, err
-	}
-	l.clearActive(handle)
-	return newPipeConn(handle, l.name), nil
-}
-
-func (l *pipeListener) clearActive(handle windows.Handle) {
-	l.mu.Lock()
-	if l.active == handle {
-		l.active = windows.InvalidHandle
-	}
-	l.mu.Unlock()
-}
-
-func (l *pipeListener) Close() error {
-	l.mu.Lock()
-	if l.closed {
-		l.mu.Unlock()
-		return nil
-	}
-	l.closed = true
-	activeHandle := l.active
-	l.mu.Unlock()
-
-	// 用一次本地连接唤醒阻塞中的 ConnectNamedPipe。
-	woken := false
-	name, err := windows.UTF16PtrFromString(l.name)
-	if err == nil {
-		if handle, openErr := windows.CreateFile(name, windows.GENERIC_READ|windows.GENERIC_WRITE, 0, nil, windows.OPEN_EXISTING, 0, 0); openErr == nil {
-			_ = windows.CloseHandle(handle)
-			woken = true
+	if handle == windows.InvalidHandle {
+		var err error
+		handle, err = createNamedPipeInstance(l.name, l.sa, false)
+		if err != nil {
+			return nil, err
 		}
 	}
 
-	// 后备：虚拟连接失败时直接关闭正在等待的 pipe handle，强制唤醒 ConnectNamedPipe
-	if !woken && activeHandle != windows.InvalidHandle {
-		_ = windows.CloseHandle(activeHandle)
+	ev, err := windows.CreateEvent(nil, 1, 0, nil)
+	if err != nil {
+		_ = windows.CloseHandle(handle)
+		return nil, err
+	}
+	defer func() { _ = windows.CloseHandle(ev) }()
+
+	ov := windows.Overlapped{HEvent: ev}
+	err = windows.ConnectNamedPipe(handle, &ov)
+	switch err {
+	case nil, windows.ERROR_PIPE_CONNECTED:
+		// 已经完成连接
+	case windows.ERROR_IO_PENDING:
+		res, waitErr := windows.WaitForMultipleObjects([]windows.Handle{ev, l.closeEvent}, false, windows.INFINITE)
+		switch res {
+		case windows.WAIT_OBJECT_0:
+			var transferred uint32
+			if getErr := windows.GetOverlappedResult(handle, &ov, &transferred, false); getErr != nil && getErr != windows.ERROR_PIPE_CONNECTED {
+				_ = windows.CloseHandle(handle)
+				return nil, getErr
+			}
+		case windows.WAIT_OBJECT_0 + 1:
+			_ = windows.CancelIoEx(handle, &ov)
+			var transferred uint32
+			_ = windows.GetOverlappedResult(handle, &ov, &transferred, true)
+			_ = windows.CloseHandle(handle)
+			return nil, net.ErrClosed
+		default:
+			_ = windows.CancelIoEx(handle, &ov)
+			var transferred uint32
+			_ = windows.GetOverlappedResult(handle, &ov, &transferred, true)
+			_ = windows.CloseHandle(handle)
+			if waitErr != nil {
+				return nil, waitErr
+			}
+			return nil, fmt.Errorf("等待管道连接失败: waitResult=%d", res)
+		}
+	default:
+		_ = windows.CloseHandle(handle)
+		return nil, err
 	}
 
+	if l.isClosed() {
+		_ = windows.CloseHandle(handle)
+		return nil, net.ErrClosed
+	}
+	return newPipeConn(handle, l.name)
+}
+
+func (l *pipeListener) isClosed() bool {
+	l.mu.Lock()
+	closed := l.closed
+	l.mu.Unlock()
+	return closed
+}
+
+func (l *pipeListener) Close() error {
+	l.closeOnce.Do(func() {
+		l.mu.Lock()
+		l.closed = true
+		first := l.firstHandle
+		l.firstHandle = windows.InvalidHandle
+		l.mu.Unlock()
+
+		if first != windows.InvalidHandle {
+			_ = windows.CloseHandle(first)
+		}
+		if l.closeEvent != 0 && l.closeEvent != windows.InvalidHandle {
+			_ = windows.SetEvent(l.closeEvent)
+		}
+	})
+	l.acceptWg.Wait()
+	l.closeEventOnce.Do(func() {
+		if l.closeEvent != 0 && l.closeEvent != windows.InvalidHandle {
+			_ = windows.CloseHandle(l.closeEvent)
+			l.closeEvent = windows.InvalidHandle
+		}
+	})
 	return nil
 }
 
 func (l *pipeListener) Addr() net.Addr { return pipeAddr(l.name) }
 
 func dial(ctx context.Context, dataDir string) (net.Conn, error) {
-	name := pipePath(dataDir)
+	name, err := pipePath(dataDir)
+	if err != nil {
+		return nil, err
+	}
 	namePtr, err := windows.UTF16PtrFromString(name)
 	if err != nil {
 		return nil, err
@@ -133,80 +210,211 @@ func dial(ctx context.Context, dataDir string) (net.Conn, error) {
 			0,
 			nil,
 			windows.OPEN_EXISTING,
-			0,
+			windows.FILE_FLAG_OVERLAPPED,
 			0,
 		)
 		if err == nil {
-			return newPipeConn(handle, name), nil
+			return newPipeConn(handle, name)
 		}
 		if err != windows.ERROR_PIPE_BUSY && err != windows.ERROR_FILE_NOT_FOUND {
 			return nil, err
 		}
+		timer := time.NewTimer(50 * time.Millisecond)
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return nil, ctx.Err()
-		case <-time.After(50 * time.Millisecond):
+		case <-timer.C:
 		}
 	}
 }
 
 type pipeConn struct {
-	file   *os.File
-	addr   pipeAddr
-	mu     sync.Mutex
-	timer  *time.Timer
-	closed bool
+	handle        windows.Handle
+	closeEvent    windows.Handle
+	addr          pipeAddr
+	mu            sync.Mutex
+	closed        bool
+	readDeadline  time.Time
+	writeDeadline time.Time
+	ioWg          sync.WaitGroup
+	closeOnce     sync.Once
 }
 
-func newPipeConn(handle windows.Handle, name string) *pipeConn {
-	return &pipeConn{file: os.NewFile(uintptr(handle), name), addr: pipeAddr(name)}
-}
-
-func (c *pipeConn) Read(p []byte) (int, error)  { return c.file.Read(p) }
-func (c *pipeConn) Write(p []byte) (int, error) { return c.file.Write(p) }
-func (c *pipeConn) Close() error {
-	c.mu.Lock()
-	if c.timer != nil {
-		c.timer.Stop()
-		c.timer = nil
+func newPipeConn(handle windows.Handle, name string) (*pipeConn, error) {
+	closeEvent, err := windows.CreateEvent(nil, 1, 0, nil)
+	if err != nil {
+		_ = windows.CloseHandle(handle)
+		return nil, fmt.Errorf("创建管道连接事件失败: %w", err)
 	}
-	c.closed = true
-	c.mu.Unlock()
-	return c.file.Close()
+	return &pipeConn{
+		handle:     handle,
+		closeEvent: closeEvent,
+		addr:       pipeAddr(name),
+	}, nil
 }
+
+func (c *pipeConn) Read(p []byte) (int, error) {
+	return c.doOverlappedIO(p, true)
+}
+
+func (c *pipeConn) Write(p []byte) (int, error) {
+	return c.doOverlappedIO(p, false)
+}
+
+func (c *pipeConn) doOverlappedIO(p []byte, isRead bool) (int, error) {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return 0, net.ErrClosed
+	}
+	deadline := c.writeDeadline
+	if isRead {
+		deadline = c.readDeadline
+	}
+	if !deadline.IsZero() && !time.Now().Before(deadline) {
+		c.mu.Unlock()
+		return 0, os.ErrDeadlineExceeded
+	}
+	c.ioWg.Add(1)
+	c.mu.Unlock()
+	defer c.ioWg.Done()
+
+	ev, err := windows.CreateEvent(nil, 1, 0, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = windows.CloseHandle(ev) }()
+
+	var transferred uint32
+	ov := windows.Overlapped{HEvent: ev}
+	if isRead {
+		err = windows.ReadFile(c.handle, p, &transferred, &ov)
+	} else {
+		err = windows.WriteFile(c.handle, p, &transferred, &ov)
+	}
+	if err == nil {
+		return int(transferred), nil
+	}
+	if isRead && err == windows.ERROR_BROKEN_PIPE {
+		return 0, io.EOF
+	}
+	if err != windows.ERROR_IO_PENDING {
+		return 0, err
+	}
+
+	waitMs := remainingTimeoutMs(deadline)
+	res, waitErr := windows.WaitForMultipleObjects([]windows.Handle{ev, c.closeEvent}, false, waitMs)
+	switch {
+	case res == windows.WAIT_OBJECT_0:
+		getErr := windows.GetOverlappedResult(c.handle, &ov, &transferred, false)
+		if getErr == nil {
+			return int(transferred), nil
+		}
+		if isRead && getErr == windows.ERROR_BROKEN_PIPE {
+			return 0, io.EOF
+		}
+		if getErr == windows.ERROR_OPERATION_ABORTED && c.isClosed() {
+			return 0, net.ErrClosed
+		}
+		return 0, getErr
+	case res == windows.WAIT_OBJECT_0+1:
+		_ = windows.CancelIoEx(c.handle, &ov)
+		_ = windows.GetOverlappedResult(c.handle, &ov, &transferred, true)
+		return 0, net.ErrClosed
+	case res == uint32(windows.WAIT_TIMEOUT) || waitErr == windows.WAIT_TIMEOUT:
+		_ = windows.CancelIoEx(c.handle, &ov)
+		if getErr := windows.GetOverlappedResult(c.handle, &ov, &transferred, true); getErr == nil {
+			return int(transferred), nil
+		}
+		return 0, os.ErrDeadlineExceeded
+	default:
+		_ = windows.CancelIoEx(c.handle, &ov)
+		_ = windows.GetOverlappedResult(c.handle, &ov, &transferred, true)
+		if waitErr != nil {
+			return 0, waitErr
+		}
+		return 0, fmt.Errorf("管道 I/O 等待失败: waitResult=%d", res)
+	}
+}
+
+func remainingTimeoutMs(deadline time.Time) uint32 {
+	if deadline.IsZero() {
+		return windows.INFINITE
+	}
+	rem := time.Until(deadline)
+	if rem <= 0 {
+		return 0
+	}
+	ms := rem.Milliseconds()
+	if ms > int64(windows.INFINITE-1) {
+		return windows.INFINITE - 1
+	}
+	return uint32(ms)
+}
+
+func (c *pipeConn) isClosed() bool {
+	c.mu.Lock()
+	closed := c.closed
+	c.mu.Unlock()
+	return closed
+}
+
+func (c *pipeConn) Close() error {
+	var closeErr error
+	c.closeOnce.Do(func() {
+		c.mu.Lock()
+		c.closed = true
+		c.mu.Unlock()
+		if c.closeEvent != 0 && c.closeEvent != windows.InvalidHandle {
+			_ = windows.SetEvent(c.closeEvent)
+		}
+		c.ioWg.Wait()
+		if c.handle != windows.InvalidHandle {
+			closeErr = windows.CloseHandle(c.handle)
+			c.handle = windows.InvalidHandle
+		}
+		if c.closeEvent != 0 && c.closeEvent != windows.InvalidHandle {
+			_ = windows.CloseHandle(c.closeEvent)
+			c.closeEvent = windows.InvalidHandle
+		}
+	})
+	return closeErr
+}
+
 func (c *pipeConn) LocalAddr() net.Addr  { return c.addr }
 func (c *pipeConn) RemoteAddr() net.Addr { return c.addr }
+
 func (c *pipeConn) SetDeadline(deadline time.Time) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed {
 		return net.ErrClosed
 	}
-	if c.timer != nil {
-		c.timer.Stop()
-	}
-	if deadline.IsZero() {
-		c.timer = nil
-		return nil
-	}
-	delay := time.Until(deadline)
-	if delay < 0 {
-		delay = 0
-	}
-	c.timer = time.AfterFunc(delay, func() {
-		c.mu.Lock()
-		if c.closed {
-			c.mu.Unlock()
-			return
-		}
-		c.closed = true
-		c.mu.Unlock()
-		_ = c.file.Close()
-	})
+	c.readDeadline = deadline
+	c.writeDeadline = deadline
 	return nil
 }
-func (c *pipeConn) SetReadDeadline(deadline time.Time) error  { return c.SetDeadline(deadline) }
-func (c *pipeConn) SetWriteDeadline(deadline time.Time) error { return c.SetDeadline(deadline) }
+
+func (c *pipeConn) SetReadDeadline(deadline time.Time) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return net.ErrClosed
+	}
+	c.readDeadline = deadline
+	return nil
+}
+
+func (c *pipeConn) SetWriteDeadline(deadline time.Time) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return net.ErrClosed
+	}
+	c.writeDeadline = deadline
+	return nil
+}
 
 type pipeAddr string
 

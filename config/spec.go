@@ -139,7 +139,7 @@ func validateSpecs(specs []ProcessSpec) error {
 		default:
 			return fmt.Errorf("进程 %s 的重启策略无效: %s", p.Name, p.Restart.Policy)
 		}
-		if p.Restart.InitialDelay <= 0 || p.Restart.MaxDelay <= 0 || p.Restart.ResetAfter < 0 ||
+		if p.Restart.InitialDelay <= 0 || p.Restart.MaxDelay <= 0 || p.Restart.InitialDelay > p.Restart.MaxDelay || p.Restart.ResetAfter < 0 ||
 			p.Restart.Multiplier < 1 || math.IsNaN(p.Restart.Multiplier) || math.IsInf(p.Restart.Multiplier, 0) ||
 			p.Restart.Jitter < 0 || p.Restart.Jitter >= 1 || math.IsNaN(p.Restart.Jitter) || math.IsInf(p.Restart.Jitter, 0) {
 			return fmt.Errorf("进程 %s 的重启退避配置无效", p.Name)
@@ -153,9 +153,12 @@ func validateSpecs(specs []ProcessSpec) error {
 			if p.Health.Interval <= 0 || p.Health.Timeout <= 0 || p.Health.InitialDelay < 0 || p.Health.FailureThreshold <= 0 {
 				return fmt.Errorf("进程 %s 的健康检查配置无效", p.Name)
 			}
-			_, portText, err := net.SplitHostPort(p.Health.Address)
+			host, portText, err := net.SplitHostPort(p.Health.Address)
 			if err != nil {
 				return fmt.Errorf("进程 %s 的健康检查地址无效: %w", p.Name, err)
+			}
+			if p.Health.Type == HealthHTTP && strings.TrimSpace(host) == "" {
+				return fmt.Errorf("进程 %s 的 HTTP 健康检查地址缺少主机名: %s", p.Name, p.Health.Address)
 			}
 			port, err := strconv.Atoi(portText)
 			if err != nil || port <= 0 || port > 65535 {
@@ -169,6 +172,11 @@ func validateSpecs(specs []ProcessSpec) error {
 		}
 		if p.Shutdown.Timeout <= 0 {
 			return fmt.Errorf("进程 %s 的关闭超时时间必须大于 0", p.Name)
+		}
+		for _, kw := range p.Cleanup.CommandLineKeywords {
+			if strings.TrimSpace(kw) == "" {
+				return fmt.Errorf("进程 %s 的清理关键字不能为空白", p.Name)
+			}
 		}
 		byName[p.Name] = p
 	}

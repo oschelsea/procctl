@@ -2,8 +2,10 @@ package app
 
 import (
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 )
 
@@ -42,4 +44,46 @@ func TestSizeRollingWriter(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dir, "test.4.log")); !os.IsNotExist(err) {
 		t.Error("最旧的归档文件 test.4.log 应已被删除")
 	}
+}
+
+func TestSizeRollingWriterDoesNotReopenAfterClose(t *testing.T) {
+	dir := t.TempDir()
+	w := newSizeRollingWriter(dir, "closed", 1024, 2)
+	if _, err := w.Write([]byte("before close\n")); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write([]byte("after close\n")); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "closed.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != "before close\n" {
+		t.Fatalf("closed writer reopened or appended data: %q", string(data))
+	}
+}
+
+func TestSetupLoggingConcurrentSafe(t *testing.T) {
+	prevLogger := slog.Default()
+	t.Cleanup(func() {
+		CloseLogWriter()
+		slog.SetDefault(prevLogger)
+	})
+	t.Setenv("LOGGING_DIR", t.TempDir())
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			SetupLogging()
+			slog.Info("concurrent log line")
+			CloseLogWriter()
+		}()
+	}
+	wg.Wait()
 }

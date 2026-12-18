@@ -4,11 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"sync"
 	"time"
 )
+
+const maxRPCRequestBytes = 1 << 20 // 限制单个 RPC 请求体最大 1 MiB
 
 type Handler func(context.Context, Request) Response
 
@@ -64,7 +67,7 @@ func (s *Server) serve(ctx context.Context) {
 			defer conn.Close()
 			_ = conn.SetDeadline(time.Now().Add(2 * time.Minute))
 			var request Request
-			decoder := json.NewDecoder(conn)
+			decoder := json.NewDecoder(io.LimitReader(conn, maxRPCRequestBytes))
 			if err := decoder.Decode(&request); err != nil {
 				_ = json.NewEncoder(conn).Encode(ErrorResponse(fmt.Errorf("解析请求失败: %w", err)))
 				return

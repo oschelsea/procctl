@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 )
 
 // sizeRollingWriter 按文件大小滚动的日志写入器。
@@ -18,10 +19,12 @@ type sizeRollingWriter struct {
 	maxSize  int64
 	maxFiles int
 
-	mu     sync.Mutex
-	file   *os.File
-	size   int64
-	warned bool
+	mu              sync.Mutex
+	file            *os.File
+	size            int64
+	warned          bool
+	closed          bool
+	rolloverRetryAt time.Time
 }
 
 // newSizeRollingWriter 创建滚动日志写入器。
@@ -35,16 +38,27 @@ func (w *sizeRollingWriter) Write(p []byte) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
+	if w.closed {
+		return len(p), nil
+	}
 	if w.file == nil {
 		if err := w.open(); err != nil {
 			w.warnOnce("无法打开日志文件", err)
 			return len(p), nil
 		}
 	}
-	if w.size+int64(len(p)) > w.maxSize {
+	if w.size+int64(len(p)) > w.maxSize && (w.rolloverRetryAt.IsZero() || !time.Now().Before(w.rolloverRetryAt)) {
 		if err := w.rollover(); err != nil {
 			w.warnOnce("日志文件滚动失败", err)
-			return len(p), nil
+			w.rolloverRetryAt = time.Now().Add(time.Minute)
+			// 滚动失败（例如文件被外部短暂占用）后尽量恢复当前日志文件继续写入，避免后续全部丢失
+			if w.file == nil {
+				if openErr := w.open(); openErr != nil {
+					return len(p), nil
+				}
+			}
+		} else {
+			w.rolloverRetryAt = time.Time{}
 		}
 	}
 	n, err := w.file.Write(p)
@@ -112,10 +126,11 @@ func (w *sizeRollingWriter) warnOnce(action string, err error) {
 	fmt.Fprintf(os.Stderr, "警告：%s: %v\n", action, err)
 }
 
-// Close 关闭当前日志文件。
+// Close 关闭当前日志文件，并标记为已关闭防止后续延迟日志重开句柄。
 func (w *sizeRollingWriter) Close() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	w.closed = true
 	if w.file != nil {
 		err := w.file.Close()
 		w.file = nil
@@ -124,7 +139,10 @@ func (w *sizeRollingWriter) Close() error {
 	return nil
 }
 
-var logWriter *sizeRollingWriter
+var (
+	logWriterMu sync.Mutex
+	logWriter   *sizeRollingWriter
+)
 
 // SetupLogging 配置日志输出：同时输出到控制台（stderr）和文件（默认 logs/procctl.log）。
 // 控制台日志走 stderr，避免与交互式命令行的 stdout 输出互相干扰。
@@ -149,18 +167,25 @@ func SetupLogging() {
 	if logDir == "" {
 		logDir = "logs"
 	}
+
+	logWriterMu.Lock()
 	if logWriter != nil {
 		_ = logWriter.Close()
 	}
 	logWriter = newSizeRollingWriter(logDir, "procctl", 32*1024*1024, 20)
 	fileHandler := slog.NewTextHandler(logWriter, opts)
+	logWriterMu.Unlock()
 
 	slog.SetDefault(slog.New(slog.NewMultiHandler(consoleHandler, fileHandler)))
 }
 
 // CloseLogWriter 关闭日志文件句柄。
 func CloseLogWriter() {
-	if logWriter != nil {
-		_ = logWriter.Close()
+	logWriterMu.Lock()
+	w := logWriter
+	logWriter = nil
+	logWriterMu.Unlock()
+	if w != nil {
+		_ = w.Close()
 	}
 }

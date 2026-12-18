@@ -1,4 +1,5 @@
 @echo off
+chcp 65001 >nul
 rem 产品重启脚本（Windows）：先优雅停止再启动
 cd /d "%~dp0"
 

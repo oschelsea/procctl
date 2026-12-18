@@ -26,6 +26,7 @@ func TestParseArgsOperations(t *testing.T) {
 		{[]string{"install"}, "install", "processes.yml", false, false, false, false, ""},
 		{[]string{"uninstall"}, "uninstall", "processes.yml", false, false, false, false, ""},
 		{[]string{"--service", "--workdir", "D:/products/a", "--config", "a.yml"}, "", "a.yml", true, false, false, true, "D:/products/a"},
+		{[]string{"--service", "--workdir=D:/products/b", "--config=b.yml"}, "", "b.yml", true, false, false, true, "D:/products/b"},
 	}
 	for _, c := range cases {
 		opts, err := parseArgs(c.args)
@@ -40,8 +41,18 @@ func TestParseArgsOperations(t *testing.T) {
 		}
 	}
 
-	if _, err := parseArgs([]string{"--unknown"}); err == nil {
-		t.Fatal("expected error for unknown flag")
+	invalidCases := [][]string{
+		{"--unknown"},
+		{"start", "stop"},
+		{"a.yml", "b.yml"},
+		{"--config=a.yml", "b.yml"},
+		{"--config="},
+		{"--workdir="},
+	}
+	for _, args := range invalidCases {
+		if _, err := parseArgs(args); err == nil {
+			t.Fatalf("expected error for invalid args %v", args)
+		}
 	}
 }
 

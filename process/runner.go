@@ -69,6 +69,16 @@ type OSProcessRunner struct{}
 func NewOSProcessRunner() *OSProcessRunner { return &OSProcessRunner{} }
 
 func (r *OSProcessRunner) Start(spec config.ProcessSpec, generation uint64) (*ProcessHandle, error) {
+	if spec.Exec.VisibleConsole && runtime.GOOS == "windows" {
+		if strings.ContainsAny(spec.Exec.Command, "\r\n") {
+			return nil, fmt.Errorf("可见控制台模式禁止命令包含换行符")
+		}
+		for _, arg := range spec.Exec.Args {
+			if strings.ContainsAny(arg, "\r\n") {
+				return nil, fmt.Errorf("可见控制台模式禁止参数包含换行符")
+			}
+		}
+	}
 	args := buildSpecCommand(spec)
 	if len(args) == 0 || strings.TrimSpace(args[0]) == "" {
 		return nil, fmt.Errorf("启动命令为空")
@@ -110,8 +120,9 @@ func (r *OSProcessRunner) Terminate(ctx context.Context, spec config.ProcessSpec
 		cmd := exec.CommandContext(shutdownCtx, spec.Shutdown.Command, spec.Shutdown.Args...)
 		cmd.Dir = spec.Exec.WorkingDir
 		cmd.Env = mergeEnvironment(spec.Exec.Environment)
-		cmd.Stdout = io.Discard
-		cmd.Stderr = io.Discard
+		// 显式置 nil 由 os/exec 直接绑定 NUL/devnull，避免创建管道导致孙进程继承后阻塞 Wait
+		cmd.Stdout = nil
+		cmd.Stderr = nil
 		_ = cmd.Run()
 		cancel()
 		if waitHandleExit(ctx, handle, time.Until(gracefulDeadline)) {
@@ -161,13 +172,23 @@ func waitHandleExit(ctx context.Context, handle *ProcessHandle, timeout time.Dur
 	}
 }
 
+// visibleConsoleTitle 返回可见控制台的安全窗口标题，剥离换行与引号/百分号等 cmd 元字符。
+func visibleConsoleTitle(spec config.ProcessSpec) string {
+	title := spec.DisplayName
+	if title == "" {
+		title = spec.Name
+	}
+	title = strings.NewReplacer("\r", "", "\n", "", "\"", "'", "%", "_").Replace(title)
+	return title
+}
+
 func buildSpecCommand(spec config.ProcessSpec) []string {
 	command := spec.Exec.Command
 	if spec.Exec.VisibleConsole && runtime.GOOS == "windows" {
 		// 与 Java 版保持一致：由 start 创建真实的可见控制台，/wait 让
 		// 外层 cmd 持续等待真实进程。批处理文件额外使用 cmd /c call，
 		// 确保脚本结束后窗口也退出，从而能立即触发自动重启。
-		prefix := []string{"cmd", "/d", "/c", "start", "/wait", ""}
+		prefix := []string{"cmd", "/d", "/c", "start", "/wait", visibleConsoleTitle(spec)}
 		if isBatchCommand(command) {
 			prefix = append(prefix, "cmd", "/d", "/c", "call")
 		}
@@ -183,8 +204,13 @@ func buildSpecCommand(spec config.ProcessSpec) []string {
 }
 
 // quoteCmdArg 为 Windows cmd 参数转义工具，供可见控制台命令行构建使用。
+// 在 cmd.exe 解析规则中：双引号内 ^ 不起转义作用，反而会把引号闭合；
+// 因此使用 "" 保持成对引号闭合，并用 "^%" 阻断环境变量展开，同时剔除换行符。
 func quoteCmdArg(arg string) string {
-	return "\"" + strings.ReplaceAll(arg, "\"", "^\"") + "\""
+	cleaned := strings.NewReplacer("\r", "", "\n", "").Replace(arg)
+	cleaned = strings.ReplaceAll(cleaned, "\"", "\"\"")
+	cleaned = strings.ReplaceAll(cleaned, "%", "\"^%\"")
+	return "\"" + cleaned + "\""
 }
 
 func isBatchCommand(command string) bool {
@@ -216,13 +242,15 @@ func mergeEnvironment(overrides map[string]string) []string {
 		display[idx] = key
 		values[idx] = item[pos+1:]
 	}
+	overrideKeys := make(map[string]string, len(overrides))
 	for key, value := range overrides {
 		idx := index(key)
-		if existing, ok := display[idx]; ok && existing != key {
-			// Windows 下环境变量键不区分大小写：仅大小写不同的重复键，
+		if existing, ok := overrideKeys[idx]; ok && existing != key {
+			// Windows 下环境变量键不区分大小写：overrides 内部仅大小写不同的重复键，
 			// 后写入者覆盖前者，最终结果受 map 迭代顺序影响，属配置错误。
 			slog.Warn("环境变量键仅大小写不同，后者将覆盖前者", "previous", existing, "current", key)
 		}
+		overrideKeys[idx] = key
 		display[idx] = key
 		values[idx] = value
 	}
@@ -236,15 +264,15 @@ func mergeEnvironment(overrides map[string]string) []string {
 
 func configureSpecOutput(cmd *exec.Cmd, output config.OutputSpec, visibleConsole bool) []io.Closer {
 	if visibleConsole && runtime.GOOS == "windows" {
-		// 外层 cmd 的输出按 Java 版处理为丢弃；start 创建的真实子进程
-		// 会获得自己的控制台标准句柄，startup.cmd/java 输出显示在那里。
-		cmd.Stdout = io.Discard
-		cmd.Stderr = io.Discard
+		// 外层 cmd 的输出按 Java 版处理为丢弃（置 nil 由 os/exec 绑定 NUL，不建立管道）；
+		// start 创建的真实子进程会获得自己的控制台标准句柄。
+		cmd.Stdout = nil
+		cmd.Stderr = nil
 		return nil
 	}
 	if !output.Redirect {
-		cmd.Stdout = io.Discard
-		cmd.Stderr = io.Discard
+		cmd.Stdout = nil
+		cmd.Stderr = nil
 		return nil
 	}
 	var closers []io.Closer

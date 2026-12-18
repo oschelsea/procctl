@@ -35,14 +35,6 @@ func setupSysProcAttr(cmd *exec.Cmd, visibleConsole bool) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: createNoWindow, HideWindow: true}
 }
 
-// killProcessTree 先尝试优雅终止，超时后强制终止进程树。
-func killProcessTree(cmd *exec.Cmd) {
-	if cmd == nil || cmd.Process == nil {
-		return
-	}
-	killProcessTreeByPid(cmd.Process.Pid)
-}
-
 // killProcessTreeByPid 终止以 pid 为根的进程树（先尝试优雅终止，超时后强制终止）。
 func killProcessTreeByPid(pid int) {
 	if pid <= 0 {
@@ -87,34 +79,36 @@ func killProcessTreeByPid(pid int) {
 	}
 }
 
-// collectDescendants 递归收集 pid 的所有子孙进程 PID。
+// collectDescendants 一次性枚举进程快照并收集 pid 的所有子孙进程 PID（带环检测）。
 func collectDescendants(pid int) []int {
 	var result []int
 	procs, err := process.Processes()
 	if err != nil {
 		return result
 	}
-	children := findChildren(procs, pid)
-	for _, child := range children {
-		result = append(result, child)
-		result = append(result, collectDescendants(child)...)
-	}
-	return result
-}
-
-// findChildren 返回 procs 中所有父进程为 parentPid 的进程 PID。
-func findChildren(procs []*process.Process, parentPid int) []int {
-	var children []int
+	childrenByPPID := make(map[int][]int, len(procs))
 	for _, proc := range procs {
 		ppid, err := proc.Ppid()
 		if err != nil {
 			continue
 		}
-		if ppid == int32(parentPid) {
-			children = append(children, int(proc.Pid))
+		childrenByPPID[int(ppid)] = append(childrenByPPID[int(ppid)], int(proc.Pid))
+	}
+	visited := map[int]bool{pid: true}
+	queue := []int{pid}
+	for len(queue) > 0 {
+		curr := queue[0]
+		queue = queue[1:]
+		for _, child := range childrenByPPID[curr] {
+			if visited[child] {
+				continue
+			}
+			visited[child] = true
+			result = append(result, child)
+			queue = append(queue, child)
 		}
 	}
-	return children
+	return result
 }
 
 // allProcessesExited 检查根进程及所有子孙进程是否都已退出。
@@ -128,27 +122,6 @@ func allProcessesExited(rootPid int, descendants []int) bool {
 		}
 	}
 	return true
-}
-
-// findTargetChildProcess 查找 cmd /c start 启动的真实子进程（过滤 conhost.exe）。
-func findTargetChildProcess(pid int) int {
-	procs, err := process.Processes()
-	if err != nil {
-		return 0
-	}
-	for _, proc := range procs {
-		ppid, err := proc.Ppid()
-		if err != nil {
-			continue
-		}
-		if ppid == int32(pid) {
-			name, _ := proc.Name()
-			if strings.ToLower(name) != "conhost.exe" {
-				return int(proc.Pid)
-			}
-		}
-	}
-	return 0
 }
 
 // killProcessGracefully 在 Windows 上无 SIGTERM 语义，返回 false 走强制关闭。

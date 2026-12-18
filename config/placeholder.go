@@ -16,10 +16,12 @@ const LatestSemanticVersion = "LATEST_SEMANTIC_VERSION"
 var (
 	// ${key} 或 ${key:default}
 	placeholderPattern = regexp.MustCompile(`\$\{([^}:]+)(?::([^}]*))?\}`)
-	// semver 版本号模式，支持可选的第四位修订号
-	semverPattern = regexp.MustCompile(`(\d+)\.(\d+)\.(\d+)(?:\.(\d+))?`)
+	// 精确匹配由 prefix 与 suffix 包裹的语义版本号，避免误匹配前缀中含有的数字或后缀（如 -beta）
+	semverExactPattern = regexp.MustCompile(`^(\d+)\.(\d+)\.(\d+)(?:\.(\d+))?$`)
 	// ${LATEST_SEMANTIC_VERSION}
 	latestVersionPattern = regexp.MustCompile(`\$\{` + LatestSemanticVersion + `\}`)
+	// 匹配文件名或目录名模式中的前缀与后缀（允许空前缀，如 ${LATEST_SEMANTIC_VERSION}.jar）
+	latestFilePattern = regexp.MustCompile(`^(.*)\$\{` + LatestSemanticVersion + `\}(.*)$`)
 )
 
 // PlaceholderResolver 占位符解析器，从环境变量与内置变量中取值。
@@ -88,10 +90,20 @@ func (r *PlaceholderResolver) Resolve(text string) (string, error) {
 // ResolveLatestSemanticVersion 解析文本中的 ${LATEST_SEMANTIC_VERSION} 占位符，
 // 在工作目录下查找匹配的最大版本号文件。
 func (r *PlaceholderResolver) ResolveLatestSemanticVersion(text, workingDirectory string) (string, error) {
+	return r.resolveLatestSemanticVersion(text, workingDirectory, false)
+}
+
+// ResolveLatestSemanticVersionDir 解析目录路径中的 ${LATEST_SEMANTIC_VERSION} 占位符，
+// 在基准目录下查找匹配的最大版本号子目录。
+func (r *PlaceholderResolver) ResolveLatestSemanticVersionDir(text, baseDirectory string) (string, error) {
+	return r.resolveLatestSemanticVersion(text, baseDirectory, true)
+}
+
+func (r *PlaceholderResolver) resolveLatestSemanticVersion(text, workingDirectory string, matchDirs bool) (string, error) {
 	if !latestVersionPattern.MatchString(text) {
 		return text, nil
 	}
-	latest, err := r.findLatestVersionFromPath(text, workingDirectory)
+	latest, err := r.findLatestVersionFromPath(text, workingDirectory, matchDirs)
 	if err != nil {
 		return "", err
 	}
@@ -101,20 +113,25 @@ func (r *PlaceholderResolver) ResolveLatestSemanticVersion(text, workingDirector
 	return latestVersionPattern.ReplaceAllString(text, latest), nil
 }
 
-// findLatestVersionFromPath 基于文件路径模式查找最新版本号。
-func (r *PlaceholderResolver) findLatestVersionFromPath(filePathPattern, workingDirectory string) (string, error) {
+// findLatestVersionFromPath 基于文件路径或目录路径模式查找最新版本号。
+func (r *PlaceholderResolver) findLatestVersionFromPath(filePathPattern, workingDirectory string, matchDirs bool) (string, error) {
 	normalized := filepath.FromSlash(filePathPattern)
 
 	directory := ""
 	fileNamePattern := normalized
 	if i := strings.LastIndexAny(normalized, "/\\"); i >= 0 {
 		directory = normalized[:i]
+		// 保留磁盘根目录或 POSIX 根目录（如 "/" 或 "C:\"）
+		if directory == "" && strings.HasPrefix(normalized, string(os.PathSeparator)) {
+			directory = string(os.PathSeparator)
+		} else if len(directory) == 2 && directory[1] == ':' && i+1 < len(normalized) {
+			directory = normalized[:i+1]
+		}
 		fileNamePattern = normalized[i+1:]
 	}
 
-	// 从文件名模式中提取前缀和后缀
-	fileRe := regexp.MustCompile(`^(.+)\$\{` + LatestSemanticVersion + `\}(.*)$`)
-	fileMatch := fileRe.FindStringSubmatch(fileNamePattern)
+	// 从文件名模式中提取前缀和后缀（允许空前缀）
+	fileMatch := latestFilePattern.FindStringSubmatch(fileNamePattern)
 	if fileMatch == nil {
 		return "", fmt.Errorf("无法解析文件名模式: %s", fileNamePattern)
 	}
@@ -124,19 +141,19 @@ func (r *PlaceholderResolver) findLatestVersionFromPath(filePathPattern, working
 	if directory == "" {
 		// 仅文件名，使用工作目录
 		searchDir = workingDirectory
-	} else if workingDirectory != "" {
+	} else if !filepath.IsAbs(directory) && workingDirectory != "" {
 		searchDir = filepath.Join(workingDirectory, directory)
 	}
 
-	latest := r.findLatestSemanticVersion(searchDir, prefix, suffix)
+	latest := r.findLatestSemanticVersion(searchDir, prefix, suffix, matchDirs)
 	if latest == "" {
-		return "", fmt.Errorf("在目录 %s 中找不到匹配 %s*%s 的文件", searchDir, prefix, suffix)
+		return "", fmt.Errorf("在目录 %s 中找不到匹配 %s*%s 的条目", searchDir, prefix, suffix)
 	}
 	return latest, nil
 }
 
 // findLatestSemanticVersion 在指定目录中查找匹配前缀/后缀的最新语义版本号。
-func (r *PlaceholderResolver) findLatestSemanticVersion(directory, prefix, suffix string) string {
+func (r *PlaceholderResolver) findLatestSemanticVersion(directory, prefix, suffix string, matchDirs bool) string {
 	if strings.TrimSpace(directory) == "" {
 		return ""
 	}
@@ -151,20 +168,22 @@ func (r *PlaceholderResolver) findLatestSemanticVersion(directory, prefix, suffi
 
 	versions := make([]semanticVersion, 0)
 	for _, e := range entries {
-		if e.IsDir() {
+		if e.IsDir() != matchDirs {
 			continue
 		}
 		name := e.Name()
+		if len(name) < len(prefix)+len(suffix) {
+			continue
+		}
 		if prefix != "" && !strings.HasPrefix(name, prefix) {
 			continue
 		}
 		if suffix != "" && !strings.HasSuffix(name, suffix) {
 			continue
 		}
-		if m := semverPattern.FindString(name); m != "" {
-			if v, err := parseSemanticVersion(m); err == nil {
-				versions = append(versions, v)
-			}
+		middle := name[len(prefix) : len(name)-len(suffix)]
+		if v, err := parseSemanticVersion(middle); err == nil {
+			versions = append(versions, v)
 		}
 	}
 	if len(versions) == 0 {
@@ -177,10 +196,11 @@ func (r *PlaceholderResolver) findLatestSemanticVersion(directory, prefix, suffi
 // semanticVersion 语义版本号，支持四段式。
 type semanticVersion struct {
 	major, minor, patch, revision int
+	hasRevision                   bool
 }
 
 func parseSemanticVersion(s string) (semanticVersion, error) {
-	m := semverPattern.FindStringSubmatch(s)
+	m := semverExactPattern.FindStringSubmatch(s)
 	if m == nil {
 		return semanticVersion{}, fmt.Errorf("无效的语义版本格式: %s", s)
 	}
@@ -190,6 +210,7 @@ func parseSemanticVersion(s string) (semanticVersion, error) {
 	v.patch, _ = strconv.Atoi(m[3])
 	if m[4] != "" {
 		v.revision, _ = strconv.Atoi(m[4])
+		v.hasRevision = true
 	}
 	return v, nil
 }
@@ -204,11 +225,15 @@ func (v semanticVersion) less(o semanticVersion) bool {
 	if v.patch != o.patch {
 		return v.patch < o.patch
 	}
-	return v.revision < o.revision
+	if v.revision != o.revision {
+		return v.revision < o.revision
+	}
+	// 四段式 1.2.3.0 与三段式 1.2.3 数值相等，保持稳定性
+	return !v.hasRevision && o.hasRevision
 }
 
 func (v semanticVersion) String() string {
-	if v.revision > 0 {
+	if v.hasRevision {
 		return fmt.Sprintf("%d.%d.%d.%d", v.major, v.minor, v.patch, v.revision)
 	}
 	return fmt.Sprintf("%d.%d.%d", v.major, v.minor, v.patch)

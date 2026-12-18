@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 
 	"github.com/gofrs/flock"
 
@@ -36,19 +37,47 @@ func (h *procctlServiceHandler) Execute(args []string, r <-chan svc.ChangeReques
 	for {
 		select {
 		case <-h.rt.ShutdownRequests():
-			statuses <- svc.Status{State: svc.StopPending}
-			h.rt.DoShutdown()
+			h.shutdownWithHeartbeat(r, statuses)
 			return false, 0
 		case c := <-r:
 			switch c.Cmd {
 			case svc.Interrogate:
 				statuses <- c.CurrentStatus
 			case svc.Stop, svc.Shutdown:
-				statuses <- svc.Status{State: svc.StopPending}
-				h.rt.DoShutdown()
+				h.shutdownWithHeartbeat(r, statuses)
 				return false, 0
 			default:
 				statuses <- c.CurrentStatus
+			}
+		}
+	}
+}
+
+// shutdownWithHeartbeat 在 StopPending 期间定期递增 CheckPoint 上报 SCM，
+// 防止多进程优雅关闭超过 Windows 默认 20~30s 服务控制超时被强杀。
+func (h *procctlServiceHandler) shutdownWithHeartbeat(r <-chan svc.ChangeRequest, statuses chan<- svc.Status) {
+	const waitHintMs = 30000
+	var checkPoint uint32 = 1
+	statuses <- svc.Status{State: svc.StopPending, CheckPoint: checkPoint, WaitHint: waitHintMs}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.rt.DoShutdown()
+	}()
+
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-done:
+			return
+		case <-ticker.C:
+			checkPoint++
+			statuses <- svc.Status{State: svc.StopPending, CheckPoint: checkPoint, WaitHint: waitHintMs}
+		case c := <-r:
+			if c.Cmd == svc.Interrogate {
+				statuses <- svc.Status{State: svc.StopPending, CheckPoint: checkPoint, WaitHint: waitHintMs}
 			}
 		}
 	}
@@ -120,6 +149,14 @@ func RunInstallOperation(configFile, workdir string) int {
 	absConfig, err := filepath.Abs(configFile)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "错误：无法获取配置文件路径:", err)
+		return 1
+	}
+	if dirInfo, statErr := os.Stat(absDir); statErr != nil || !dirInfo.IsDir() {
+		fmt.Fprintln(os.Stderr, "错误：产品目录不存在或不是目录:", absDir)
+		return 1
+	}
+	if cfgInfo, statErr := os.Stat(absConfig); statErr != nil || cfgInfo.IsDir() {
+		fmt.Fprintln(os.Stderr, "错误：配置文件不存在或不是有效文件:", absConfig)
 		return 1
 	}
 
@@ -204,6 +241,16 @@ func RunUninstallOperation(workdir string) int {
 
 	if _, err := s.Control(svc.Stop); err != nil {
 		slog.Debug("服务可能未在运行，继续卸载", "err", err)
+	} else {
+		// 等待服务状态真正转为 Stopped 后再删除，避免残留 MARKED_FOR_DELETE 状态
+		deadline := time.Now().Add(30 * time.Second)
+		for time.Now().Before(deadline) {
+			st, queryErr := s.Query()
+			if queryErr != nil || st.State == svc.Stopped {
+				break
+			}
+			time.Sleep(250 * time.Millisecond)
+		}
 	}
 	if err := s.Delete(); err != nil {
 		fmt.Fprintln(os.Stderr, "错误：删除 Windows 服务失败:", err)

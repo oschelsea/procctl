@@ -3,10 +3,10 @@ package control
 import (
 	"context"
 	"fmt"
-	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -58,19 +58,31 @@ func RunStartOperation(configFile, dir string) int {
 		return 1
 	}
 	cmd := platform.NewDetachedCommand(self, configFile, "--daemon")
-	cmd.Stdout = io.Discard
-	cmd.Stderr = io.Discard
+	// 置 nil 由 os/exec 直接绑定 OS 的空设备，避免 Unix 下父进程退出关闭管道导致子进程触发 SIGPIPE
+	cmd.Stdout = nil
+	cmd.Stderr = nil
 	if err := cmd.Start(); err != nil {
 		fmt.Fprintln(os.Stderr, "错误：启动控制器失败:", err)
 		return 1
 	}
 	daemonPID := cmd.Process.Pid
+	// 异步回收子进程并实时感知早退，防止 Unix 上僵尸进程仍被 IsPidAlive 判定为存活
+	exitCh := make(chan error, 1)
+	go func() {
+		exitCh <- cmd.Wait()
+	}()
 	fmt.Printf("正在启动进程控制器（PID: %d）...\n", daemonPID)
 	slog.Info("已启动后台控制器，正在等待受管进程就绪", "controllerPid", daemonPID, "configFile", configFile)
 	deadline := time.Now().Add(startWaitTimeout)
 	var last *localrpc.StatusPayload
 	progress := newStartProgressReporter()
 	for time.Now().Before(deadline) {
+		select {
+		case <-exitCh:
+			fmt.Fprintln(os.Stderr, "错误：控制器进程已退出，请查看日志")
+			return 1
+		default:
+		}
 		if !model.IsPidAlive(daemonPID) {
 			fmt.Fprintln(os.Stderr, "错误：控制器进程已退出，请查看日志")
 			return 1
@@ -284,5 +296,16 @@ func sameExecutable(pid int) bool {
 	}
 	targetAbs, _ := filepath.Abs(target)
 	selfAbs, _ := filepath.Abs(self)
-	return strings.EqualFold(filepath.Clean(targetAbs), filepath.Clean(selfAbs))
+	if resolved, err := filepath.EvalSymlinks(targetAbs); err == nil {
+		targetAbs = resolved
+	}
+	if resolved, err := filepath.EvalSymlinks(selfAbs); err == nil {
+		selfAbs = resolved
+	}
+	targetClean := filepath.Clean(targetAbs)
+	selfClean := filepath.Clean(selfAbs)
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(targetClean, selfClean)
+	}
+	return targetClean == selfClean
 }

@@ -61,16 +61,18 @@ func (c *ProcessCleaner) cleanupSpec(spec config.ProcessSpec) {
 			pids[pid] = "命令行关键字"
 		}
 	}
-	if _, portText, err := net.SplitHostPort(spec.Health.Address); err == nil {
-		if port, parseErr := strconv.Atoi(portText); parseErr == nil && port > 0 {
-			for _, pid := range c.findProcessesByPort(port) {
-				if _, exists := pids[pid]; exists {
-					continue
-				}
-				if spec.Cleanup.ByPort {
-					pids[pid] = "健康检查端口"
-				} else {
-					slog.Warn("端口上存在未知监听进程，为避免误杀已跳过", "name", spec.Name, "port", port, "pid", pid)
+	if spec.Health.Type != config.HealthDisabled {
+		if _, portText, err := net.SplitHostPort(spec.Health.Address); err == nil {
+			if port, parseErr := strconv.Atoi(portText); parseErr == nil && port > 0 {
+				for _, pid := range c.findProcessesByPort(port) {
+					if _, exists := pids[pid]; exists {
+						continue
+					}
+					if spec.Cleanup.ByPort {
+						pids[pid] = "健康检查端口"
+					} else {
+						slog.Warn("端口上存在未知监听进程，为避免误杀已跳过", "name", spec.Name, "port", port, "pid", pid)
+					}
 				}
 			}
 		}
@@ -166,7 +168,13 @@ func normalizeCommandArg(arg string) string {
 }
 
 func (c *ProcessCleaner) findProcessesByKeywords(keywords []string) []int {
-	if len(keywords) == 0 {
+	validKeywords := make([]string, 0, len(keywords))
+	for _, keyword := range keywords {
+		if strings.TrimSpace(keyword) != "" {
+			validKeywords = append(validKeywords, keyword)
+		}
+	}
+	if len(validKeywords) == 0 {
 		return nil
 	}
 	var pids []int
@@ -183,7 +191,7 @@ func (c *ProcessCleaner) findProcessesByKeywords(keywords []string) []int {
 			continue
 		}
 		matched := true
-		for _, keyword := range keywords {
+		for _, keyword := range validKeywords {
 			if !strings.Contains(cmdline, keyword) {
 				matched = false
 				break

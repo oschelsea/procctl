@@ -120,3 +120,17 @@ func (l *ConfigLoader) resolveLatestIn(text, workingDirectory string) string {
 	}
 	return resolved
 }
+
+// resolveLatestDirIn 解析目录路径中的 ${LATEST_SEMANTIC_VERSION} 占位符；
+// 在基准目录中匹配最大版本号子目录。
+func (l *ConfigLoader) resolveLatestDirIn(text, baseDirectory string) string {
+	if text == "" || !strings.Contains(text, "${"+LatestSemanticVersion) {
+		return text
+	}
+	resolved, err := l.placeholder.ResolveLatestSemanticVersionDir(text, baseDirectory)
+	if err != nil {
+		slog.Warn(err.Error())
+		return text
+	}
+	return resolved
+}

@@ -21,7 +21,7 @@ func TestProductServiceName(t *testing.T) {
 		}
 	}
 
-	// 基于绝对路径与目录名生成，避免同名目录在不同父路径下冲突
+	// 仅取目录基名生成服务名：不同父路径下的同名目录会映射为同一服务名
 	a := productServiceName(filepath.Join("a", "productA"))
 	b := productServiceName(filepath.Join("b", "productA"))
 	if a != b {

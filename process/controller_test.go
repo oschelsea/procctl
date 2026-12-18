@@ -308,3 +308,85 @@ func TestControllerWaitReadyFailsAfterBackoffGrace(t *testing.T) {
 		}
 	}
 }
+
+func TestControllerWaitReadyBackoffGraceAcrossCrashLoop(t *testing.T) {
+	spec := supervisorTestSpec(t, "rapid-crash-loop", "exit_now")
+	spec.Health = config.HealthSpec{
+		Type:             config.HealthTCP,
+		Address:          "127.0.0.1:1",
+		InitialDelay:     time.Hour,
+		Interval:         time.Hour,
+		Timeout:          time.Second,
+		FailureThreshold: 1,
+	}
+	spec.Restart.MaxAttempts = -1
+	spec.Restart.InitialDelay = 20 * time.Millisecond
+	spec.Restart.MaxDelay = 30 * time.Millisecond
+	spec.Restart.Jitter = 0
+	controller, err := NewController([]config.ProcessSpec{spec}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer shutCancel()
+		_ = controller.Shutdown(shutCtx)
+	}()
+	controller.waitReadyBackoff = 250 * time.Millisecond
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := controller.StartProcess(ctx, spec.Name); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	if err := controller.waitReady(ctx, spec.Name); err == nil {
+		t.Fatal("expected crash loop backoff grace timeout")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("waitReady hung too long across rapid crash loop: %s", elapsed)
+	}
+}
+
+func TestControllerShutdownDoesNotReturnEmptyNameResults(t *testing.T) {
+	a := supervisorTestSpec(t, "a", "sleep")
+	b := supervisorTestSpec(t, "b", "sleep")
+	controller, err := NewController([]config.ProcessSpec{a, b}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	results := controller.Shutdown(ctx)
+	for _, r := range results {
+		if r.Name == "" {
+			t.Fatalf("Shutdown returned empty-name result: %+v", r)
+		}
+	}
+}
+
+func TestControllerRestartDiamondDependency(t *testing.T) {
+	base := supervisorTestSpec(t, "base", "sleep")
+	left := supervisorTestSpec(t, "left", "sleep")
+	left.Dependencies = []string{"base"}
+	right := supervisorTestSpec(t, "right", "sleep")
+	right.Dependencies = []string{"base"}
+	top := supervisorTestSpec(t, "top", "sleep")
+	top.Dependencies = []string{"left", "right"}
+
+	controller, err := NewController([]config.ProcessSpec{top, left, right, base}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := controller.RestartProcess(ctx, "top"); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"base", "left", "right", "top"} {
+		snap, ok := controller.Snapshot(name)
+		if !ok || !snap.Ready() {
+			t.Fatalf("%s not ready: %+v", name, snap)
+		}
+	}
+	_ = controller.Shutdown(ctx)
+}

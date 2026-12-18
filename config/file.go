@@ -162,8 +162,8 @@ func (l *ConfigLoader) buildSpec(item processFile, baseDir string) (ProcessSpec,
 	} else if !filepath.IsAbs(workDir) {
 		workDir = filepath.Join(baseDir, workDir)
 	}
-	// 工作目录本身可能含占位符，先解析，供后续版本号查找使用
-	workDir = l.resolveLatestIn(workDir, workDir)
+	// 工作目录本身可能含占位符，以 baseDir 为基准解析最新版本号子目录，供后续版本号查找使用
+	workDir = l.resolveLatestDirIn(workDir, baseDir)
 	absWorkDir, err := filepath.Abs(workDir)
 	if err != nil {
 		return ProcessSpec{}, fmt.Errorf("进程 %s 工作目录无效: %w", item.Name, err)
@@ -306,6 +306,9 @@ func resolveCommandPath(command, workDir string) string {
 	parsed := command
 	if runtime.GOOS == "windows" && strings.Contains(command, "/") {
 		parsed = strings.ReplaceAll(command, "/", "\\")
+	}
+	if filepath.IsAbs(parsed) {
+		return parsed
 	}
 	full := filepath.Join(workDir, parsed)
 	if st, err := os.Stat(full); err == nil && !st.IsDir() {

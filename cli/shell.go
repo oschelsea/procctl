@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 	"time"
+	"unicode"
 
 	"procctl/process"
 )
@@ -38,12 +39,7 @@ func (s *Shell) Run() {
 }
 
 func (s *Shell) processCommand(line string) {
-	parts := strings.SplitN(line, " ", 2)
-	command := strings.ToLower(parts[0])
-	name := ""
-	if len(parts) > 1 {
-		name = strings.TrimSpace(parts[1])
-	}
+	command, name := splitShellCommand(line)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	switch command {
@@ -110,4 +106,16 @@ func (s *Shell) printResult(action, name string, err error) {
 		return
 	}
 	fmt.Printf("%s %s 成功\n", action, name)
+}
+
+func splitShellCommand(line string) (string, string) {
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" {
+		return "", ""
+	}
+	idx := strings.IndexFunc(trimmed, unicode.IsSpace)
+	if idx < 0 {
+		return strings.ToLower(trimmed), ""
+	}
+	return strings.ToLower(trimmed[:idx]), strings.TrimSpace(trimmed[idx:])
 }

@@ -221,7 +221,7 @@ procctl install | uninstall
 
 交互模式在 Shell 内支持 `status [name]`、`list`、`start <name>`、`stop <name>`、`restart <name>`、`stop-all`、`exit`/`quit`。
 
-在管理员/root 权限下运行 `install`：Windows 注册 Automatic Windows Service，Linux 安装并 enable `procctl-<目录名>.service`。一台机器部署多个产品时，每个产品应使用独立目录、配置、数据目录和服务名。
+在管理员/root 权限下运行 `install`：Windows 注册 Automatic Windows Service，Linux 安装并 enable `procctl-<目录名>.service`。一台机器部署多个产品时，每个产品应使用独立目录、配置、数据目录和服务名（注意服务名由根目录最后一级目录名生成，安装前会检查重名冲突，不同父路径下的同名目录也会映射为同一服务名）。
 
 `stop --force` 只会在确认目标 PID 的可执行文件与当前 `procctl` 相同后强制终止 Controller，随后持有实例锁执行遗留进程清理。
 
@@ -236,6 +236,7 @@ procctl install | uninstall
 | `DATA_DIR` | `data` | 数据目录（锁、PID、状态与 RPC 端点），相对路径基于工作目录 |
 | `LOGGING_DIR` | `logs` | 日志目录，日志文件为 `procctl.log` |
 | `LOG_LEVEL` | `info` | 日志级别：`debug`、`info`、`warn`、`error`（大小写不敏感） |
+| `NO_COLOR` | 未设置 | 设为非空值时禁用控制台日志 ANSI 颜色输出 |
 | `<NAME>_ENABLED` | YAML 值 | 覆盖单进程启用状态，取值 `true`/`false`/`1`/`0`，无效时回退 YAML |
 
 ```text

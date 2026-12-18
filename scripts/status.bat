@@ -1,4 +1,5 @@
 @echo off
+chcp 65001 >nul
 rem 产品状态查询脚本（Windows）
 cd /d "%~dp0"
 
