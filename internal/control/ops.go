@@ -16,13 +16,16 @@ import (
 	"procctl/internal/app"
 	"procctl/internal/localrpc"
 	"procctl/internal/platform"
+	"procctl/internal/service"
 	"procctl/model"
 	"procctl/process"
 )
 
 const (
 	startWaitTimeout = 60 * time.Second
-	stopWaitTimeout  = 120 * time.Second
+	// stopWaitTimeout 等待控制器退出的时限。必须大于控制器自身的优雅关闭预算，
+	// 否则关闭仍在正常进行时 stop 就会报超时；余量覆盖取消启动编排、停止 RPC 等收尾耗时。
+	stopWaitTimeout = app.ShutdownBudget + time.Minute
 )
 
 func printStatusTable(st *localrpc.StatusPayload) {
@@ -30,14 +33,18 @@ func printStatusTable(st *localrpc.StatusPayload) {
 		st.ControllerPID, st.State, st.UpdatedAt.Format(time.RFC3339), st.SchemaVersion)
 	fmt.Printf("配置文件: %s\n", st.ConfigFile)
 	for _, snapshot := range st.Processes {
-		fmt.Printf("  %-24s %-18s desired=%-4s health=%-10s pid=%-8d generation=%-4d restarts=%-4d",
-			snapshot.Name, snapshot.Phase, snapshot.DesiredState, snapshot.Health,
-			snapshot.PID, snapshot.Generation, snapshot.RestartCount)
-		if snapshot.LastError != "" {
-			fmt.Printf(" error=%q", snapshot.LastError)
-		}
-		fmt.Println()
+		printProcessLine(snapshot)
 	}
+}
+
+func printProcessLine(snapshot process.ProcessSnapshot) {
+	fmt.Printf("  %-24s %-18s desired=%-4s health=%-10s pid=%-8d generation=%-4d restarts=%-4d",
+		snapshot.Name, snapshot.Phase, snapshot.DesiredState, snapshot.Health,
+		snapshot.PID, snapshot.Generation, snapshot.RestartCount)
+	if snapshot.LastError != "" {
+		fmt.Printf(" error=%q", snapshot.LastError)
+	}
+	fmt.Println()
 }
 
 func rpcCall(dir, method, name string, timeout time.Duration) (localrpc.Response, error) {
@@ -46,11 +53,109 @@ func rpcCall(dir, method, name string, timeout time.Duration) (localrpc.Response
 	return localrpc.Call(ctx, dir, localrpc.Request{Method: method, Name: name})
 }
 
+// lookupServiceRegistration 查询当前产品目录是否已登记为开机自启服务；测试中可替换。
+var lookupServiceRegistration = func() (service.Registration, bool) {
+	return service.LookupRegistration("")
+}
+
+// serviceManagedMessage 在当前产品目录已登记为系统服务时，返回拒绝由 CLI 自行拉起后台控制器的说明。
+//
+// start 与 restart 拉起的是脱离终端的独立守护进程。产品登记为服务后，这样拉起的控制器不受
+// 服务管理器（SCM/systemd）管理：服务显示为已停止，实际却有一个以当前用户身份运行的控制器占着
+// 实例锁，开机自启、崩溃自愈和 systemctl/net 的启停都会失效。因此这里不再拉起，改为提示正确的入口。
+func serviceManagedMessage(operation string) (string, bool) {
+	registration, managed := lookupServiceRegistration()
+	if !managed {
+		return "", false
+	}
+	hint := registration.StartHint
+	if operation == "restart" {
+		hint = registration.RestartHint
+	}
+	return fmt.Sprintf("错误：当前产品目录已登记为系统服务 %s，后台控制器应由服务管理器启动，procctl %s 不会自行拉起控制器。\n"+
+		"请改用：%s\n"+
+		"若当前运行的控制器不是由该服务启动的，请先执行 procctl stop 再启动服务；如需恢复手动管理，请先执行 procctl uninstall。",
+		registration.Name, operation, hint), true
+}
+
+// start / restart 的退出码。2 保留给命令行用法错误（见 main）。
+const (
+	// ExitOK 控制器已运行，且所有应运行的进程均已就绪。
+	ExitOK = 0
+	// ExitError 控制器未能启动：配置无效、控制器进程早退、RPC 不可用等。
+	ExitError = 1
+	// ExitProcessesNotReady 控制器已运行、启动编排已结束，但仍有应运行的进程未就绪
+	// （启动失败、等待重试或健康检查未通过）。控制器会继续按重启策略处理它们。
+	ExitProcessesNotReady = 3
+	// ExitStillStarting 控制器已运行，但等待时限内启动编排仍未结束（进程还在等待依赖或健康检查）。
+	ExitStillStarting = 4
+)
+
+// notReadyProcesses 返回应处于运行状态但尚未就绪的进程描述。
+// 未启用的、以及期望状态为 DOWN 的进程（autoStart: false，或一次性任务正常结束）不算在内。
+func notReadyProcesses(st *localrpc.StatusPayload) []string {
+	var pending []string
+	for _, snapshot := range st.Processes {
+		if !snapshot.Enabled || snapshot.DesiredState != process.DesiredUp || snapshot.Ready() {
+			continue
+		}
+		state := string(snapshot.Phase)
+		if snapshot.Phase == process.PhaseRunning {
+			state += "/" + string(snapshot.Health)
+		}
+		pending = append(pending, fmt.Sprintf("%s(%s)", snapshot.Name, state))
+	}
+	return pending
+}
+
+// startOutcome 根据控制器状态给出 start 的退出码与结论。
+func startOutcome(st *localrpc.StatusPayload) (int, string) {
+	pending := notReadyProcesses(st)
+	switch {
+	case st.State == "STOPPING":
+		return ExitError, "控制器正在关闭"
+	case st.State == "STARTING":
+		return ExitStillStarting, fmt.Sprintf("控制器已启动，但启动编排尚未完成，%d 个进程仍未就绪: %s",
+			len(pending), strings.Join(pending, ", "))
+	case len(pending) > 0:
+		return ExitProcessesNotReady, fmt.Sprintf("控制器已启动，但 %d 个进程未就绪: %s",
+			len(pending), strings.Join(pending, ", "))
+	default:
+		return ExitOK, "进程控制器已启动，所有应运行的进程均已就绪"
+	}
+}
+
+// reportStartOutcome 输出结论与状态表并返回退出码；非零结论写到 stderr。
+func reportStartOutcome(st *localrpc.StatusPayload) int {
+	code, message := startOutcome(st)
+	if code == ExitOK {
+		fmt.Println(message)
+	} else {
+		fmt.Fprintln(os.Stderr, message)
+	}
+	printStatusTable(st)
+	return code
+}
+
+// validateConfigFile 在本进程内加载并校验配置。后台控制器脱离终端运行，配置有误时它只能把原因写进日志
+// 然后退出；提前在这里校验，错误才能直接显示给执行命令的人。
+func validateConfigFile(configFile string) error {
+	_, err := app.LoadConfig(configFile)
+	return err
+}
+
 func RunStartOperation(configFile, dir string) int {
-	if response, err := rpcCall(dir, "status", "", 2*time.Second); err == nil && response.OK && response.Status != nil {
+	if status := runningControllerStatus(dir); status != nil {
 		fmt.Println("控制器已在运行")
-		printStatusTable(response.Status)
-		return 0
+		return reportStartOutcome(status)
+	}
+	if message, managed := serviceManagedMessage("start"); managed {
+		fmt.Fprintln(os.Stderr, message)
+		return ExitError
+	}
+	if err := validateConfigFile(configFile); err != nil {
+		fmt.Fprintf(os.Stderr, "错误：配置文件 %s 无效，未启动控制器: %v\n", configFile, err)
+		return ExitError
 	}
 	self, err := os.Executable()
 	if err != nil {
@@ -78,34 +183,40 @@ func RunStartOperation(configFile, dir string) int {
 	progress := newStartProgressReporter()
 	for time.Now().Before(deadline) {
 		select {
-		case <-exitCh:
-			fmt.Fprintln(os.Stderr, "错误：控制器进程已退出，请查看日志")
-			return 1
+		case exitErr := <-exitCh:
+			fmt.Fprintln(os.Stderr, controllerExitedMessage(exitErr))
+			return ExitError
 		default:
 		}
 		if !model.IsPidAlive(daemonPID) {
-			fmt.Fprintln(os.Stderr, "错误：控制器进程已退出，请查看日志")
-			return 1
+			fmt.Fprintln(os.Stderr, controllerExitedMessage(nil))
+			return ExitError
 		}
 		response, err := rpcCall(dir, "status", "", time.Second)
 		if err == nil && response.OK && response.Status != nil {
 			last = response.Status
 			progress.Report(last)
 			if last.State != "STARTING" {
-				fmt.Println("进程控制器已启动")
-				printStatusTable(last)
-				return 0
+				return reportStartOutcome(last)
 			}
 		}
 		time.Sleep(250 * time.Millisecond)
 	}
 	if last != nil {
-		fmt.Println("控制器已启动，部分进程仍在等待依赖或健康检查")
-		printStatusTable(last)
-		return 0
+		fmt.Fprintf(os.Stderr, "等待 %s 后启动编排仍未完成；控制器会继续在后台启动，可用 procctl status 查看进展\n", startWaitTimeout)
+		return reportStartOutcome(last)
 	}
-	fmt.Fprintln(os.Stderr, "错误：等待控制器 RPC 就绪超时")
-	return 1
+	fmt.Fprintf(os.Stderr, "错误：等待控制器 RPC 就绪超时，请查看日志 %s\n", app.LogFilePath())
+	return ExitError
+}
+
+// controllerExitedMessage 说明后台控制器在就绪之前就退出了。exitErr 为其退出状态（未知时为 nil）。
+func controllerExitedMessage(exitErr error) string {
+	message := "错误：控制器进程启动后随即退出"
+	if exitErr != nil {
+		message += "（" + exitErr.Error() + "）"
+	}
+	return message + "，请查看日志 " + app.LogFilePath()
 }
 
 type startProgressReporter struct {
@@ -193,13 +304,52 @@ func logStartProcessState(snapshot process.ProcessSnapshot) {
 	}
 }
 
-func RunStopOperation(configFile, dir string, force bool) int {
-	statusResponse, statusErr := rpcCall(dir, "status", "", 2*time.Second)
-	if statusErr != nil || !statusResponse.OK || statusResponse.Status == nil {
+// runningControllerStatus 查询运行中控制器的状态；控制器未运行或 RPC 不可用时返回 nil。
+func runningControllerStatus(dir string) *localrpc.StatusPayload {
+	response, err := rpcCall(dir, "status", "", 2*time.Second)
+	if err != nil || !response.OK {
+		return nil
+	}
+	return response.Status
+}
+
+// effectiveConfigFile 决定 stop/restart 实际使用的配置文件。
+//
+// 命令行显式指定的配置文件始终优先；未指定时沿用运行中控制器加载的那一份。
+// 控制器可能是用非默认配置启动的（procctl start custom.yml），之后不带参数执行 stop --force 或
+// restart 时若改用默认配置，就会按另一份进程清单清理遗留进程，或把产品重启成另一套配置。
+// 第二个返回值表示采用的是控制器的配置而非命令行给出的。
+func effectiveConfigFile(cliConfig string, explicit bool, status *localrpc.StatusPayload) (string, bool) {
+	if explicit || status == nil || status.ConfigFile == "" || sameFilePath(status.ConfigFile, cliConfig) {
+		return cliConfig, false
+	}
+	return status.ConfigFile, true
+}
+
+func sameFilePath(a, b string) bool {
+	if abs, err := filepath.Abs(a); err == nil {
+		a = abs
+	}
+	if abs, err := filepath.Abs(b); err == nil {
+		b = abs
+	}
+	a, b = filepath.Clean(a), filepath.Clean(b)
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
+}
+
+// RunStopOperation 停止控制器及全部受管进程。configExplicit 表示 configFile 是否由用户在命令行显式指定。
+func RunStopOperation(configFile string, configExplicit bool, dir string, force bool) int {
+	status := runningControllerStatus(dir)
+	if status == nil {
 		fmt.Println("控制器未运行，清理可能残留的进程...")
 		return runCleanupLocked(configFile, dir)
 	}
-	pid := statusResponse.Status.ControllerPID
+	pid := status.ControllerPID
+	// 强制终止控制器后要按它实际加载的配置清理受管进程，必须趁它还能应答时确定。
+	cleanupConfig, fromController := effectiveConfigFile(configFile, configExplicit, status)
 	response, err := rpcCall(dir, "shutdown", "", 5*time.Second)
 	shutdownRequested := err == nil && response.OK
 	if !shutdownRequested {
@@ -236,7 +386,10 @@ func RunStopOperation(configFile, dir string, force bool) int {
 	for deadline := time.Now().Add(5 * time.Second); model.IsPidAlive(pid) && time.Now().Before(deadline); {
 		time.Sleep(100 * time.Millisecond)
 	}
-	return runCleanupLocked(configFile, dir)
+	if fromController {
+		fmt.Printf("未指定配置文件，按控制器运行时使用的配置清理受管进程: %s\n", cleanupConfig)
+	}
+	return runCleanupLocked(cleanupConfig, dir)
 }
 
 func RunStatusOperation(dir string) int {
@@ -256,11 +409,27 @@ func RunStatusOperation(dir string) int {
 	return 0
 }
 
-func RunRestartOperation(configFile, dir string, force bool) int {
-	if code := RunStopOperation(configFile, dir, force); code != 0 {
+// RunRestartOperation 重启控制器。configExplicit 表示 configFile 是否由用户在命令行显式指定。
+func RunRestartOperation(configFile string, configExplicit bool, dir string, force bool) int {
+	// 必须在停止之前判断：若先停止再发现不能自行拉起，产品会被留在停止状态。
+	if message, managed := serviceManagedMessage("restart"); managed {
+		fmt.Fprintln(os.Stderr, message)
+		return 1
+	}
+	// 同样必须在停止之前确定：控制器退出后就无从得知它用的是哪份配置。
+	effective, fromController := effectiveConfigFile(configFile, configExplicit, runningControllerStatus(dir))
+	if fromController {
+		fmt.Printf("未指定配置文件，沿用控制器当前使用的配置: %s\n", effective)
+	}
+	// 配置有误时不能先停后启：停下来之后起不来，产品就被留在停止状态。
+	if err := validateConfigFile(effective); err != nil {
+		fmt.Fprintf(os.Stderr, "错误：配置文件 %s 无效，未执行重启，当前运行状态保持不变: %v\n", effective, err)
+		return ExitError
+	}
+	if code := RunStopOperation(effective, true, dir, force); code != 0 {
 		return code
 	}
-	return RunStartOperation(configFile, dir)
+	return RunStartOperation(effective, dir)
 }
 
 func runCleanupLocked(configFile, dir string) int {

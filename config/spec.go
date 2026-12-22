@@ -2,8 +2,11 @@ package config
 
 import (
 	"fmt"
+	"maps"
 	"math"
 	"net"
+	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -63,10 +66,13 @@ type RestartSpec struct {
 }
 
 type HealthSpec struct {
-	Type             HealthType
-	Address          string
-	Path             string
-	InitialDelay     time.Duration
+	Type         HealthType
+	Address      string
+	Path         string
+	InitialDelay time.Duration
+	// StartPeriod 启动宽限期：实例启动后的这段时间内，只要还没有通过过一次健康检查，
+	// 探测失败就不计入 FailureThreshold。0 表示不设宽限期。
+	StartPeriod      time.Duration
 	Interval         time.Duration
 	Timeout          time.Duration
 	FailureThreshold int
@@ -83,6 +89,11 @@ type OutputSpec struct {
 	StdoutFile            string
 	StderrFile            string
 	RedirectErrorToStdout bool
+	// MaxSize 输出文件的归档阈值（字节）：实例启动时文件已达到该大小则先归档再写新文件。
+	// 0 表示不归档。输出文件由受管进程直接持有，运行期间不会滚动。
+	MaxSize int64
+	// MaxBackups 每个输出文件保留的归档数量。
+	MaxBackups int
 }
 
 type CleanupSpec struct {
@@ -106,6 +117,24 @@ func (p ProcessSpec) Clone() ProcessSpec {
 	p.Shutdown.Args = append([]string(nil), p.Shutdown.Args...)
 	p.Cleanup.CommandLineKeywords = append([]string(nil), p.Cleanup.CommandLineKeywords...)
 	return p
+}
+
+// Equal 判断两份运行期配置是否完全一致，配置重载据此判断进程是否需要按新配置重启。
+// 集合字段按内容比较，不区分 nil 与空集合；其余字段逐一比较，新增字段无需修改这里。
+func (p ProcessSpec) Equal(other ProcessSpec) bool {
+	if !slices.Equal(p.Dependencies, other.Dependencies) ||
+		!slices.Equal(p.Exec.Args, other.Exec.Args) ||
+		!maps.Equal(p.Exec.Environment, other.Exec.Environment) ||
+		!slices.Equal(p.Shutdown.Args, other.Shutdown.Args) ||
+		!slices.Equal(p.Cleanup.CommandLineKeywords, other.Cleanup.CommandLineKeywords) {
+		return false
+	}
+	p.Dependencies, other.Dependencies = nil, nil
+	p.Exec.Args, other.Exec.Args = nil, nil
+	p.Exec.Environment, other.Exec.Environment = nil, nil
+	p.Shutdown.Args, other.Shutdown.Args = nil, nil
+	p.Cleanup.CommandLineKeywords, other.Cleanup.CommandLineKeywords = nil, nil
+	return reflect.DeepEqual(p, other)
 }
 
 func cloneStringsMap(input map[string]string) map[string]string {
@@ -153,6 +182,9 @@ func validateSpecs(specs []ProcessSpec) error {
 			if p.Health.Interval <= 0 || p.Health.Timeout <= 0 || p.Health.InitialDelay < 0 || p.Health.FailureThreshold <= 0 {
 				return fmt.Errorf("进程 %s 的健康检查配置无效", p.Name)
 			}
+			if p.Health.StartPeriod < 0 {
+				return fmt.Errorf("进程 %s 的健康检查启动宽限期 startPeriod 不能为负数", p.Name)
+			}
 			host, portText, err := net.SplitHostPort(p.Health.Address)
 			if err != nil {
 				return fmt.Errorf("进程 %s 的健康检查地址无效: %w", p.Name, err)
@@ -172,6 +204,12 @@ func validateSpecs(specs []ProcessSpec) error {
 		}
 		if p.Shutdown.Timeout <= 0 {
 			return fmt.Errorf("进程 %s 的关闭超时时间必须大于 0", p.Name)
+		}
+		if p.Output.MaxSize < 0 {
+			return fmt.Errorf("进程 %s 的 output.maxSize 不能为负数", p.Name)
+		}
+		if p.Output.MaxSize > 0 && p.Output.MaxBackups < 1 {
+			return fmt.Errorf("进程 %s 的 output.maxBackups 必须不小于 1", p.Name)
 		}
 		for _, kw := range p.Cleanup.CommandLineKeywords {
 			if strings.TrimSpace(kw) == "" {

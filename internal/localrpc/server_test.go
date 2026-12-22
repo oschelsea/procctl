@@ -117,3 +117,46 @@ func TestServerRejectsOversizedRequestAndClientTimeout(t *testing.T) {
 		t.Fatalf("server unhealthy after client timeout: resp=%+v err=%v", resp, err)
 	}
 }
+
+// 各方法的处理预算由 handler 自行设定（stop-all 需要数分钟），传输层给出的时限只是硬上限，
+// 不能再把请求截断在两分钟。
+func TestRequestContextAllowsLongRunningMethods(t *testing.T) {
+	dir := t.TempDir()
+	remaining := make(chan time.Duration, 1)
+	server, err := StartServer(dir, func(ctx context.Context, request Request) Response {
+		if deadline, ok := ctx.Deadline(); ok {
+			remaining <- time.Until(deadline)
+		} else {
+			remaining <- 0
+		}
+		return Response{OK: true}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	defer server.Close(ctx)
+
+	if _, err := Call(ctx, dir, Request{Method: "ping"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := <-remaining; got < MaxRequestDuration-30*time.Second {
+		t.Fatalf("handler budget = %s, want about %s", got, MaxRequestDuration)
+	}
+}
+
+// 控制器未运行时客户端应立即得到结果，而不是重试到调用方给出的超时。
+func TestCallFailsFastWhenControllerNotRunning(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	started := time.Now()
+	_, err := Call(ctx, t.TempDir(), Request{Method: "ping"})
+	elapsed := time.Since(started)
+	if err == nil {
+		t.Fatal("call without a running controller must fail")
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("call took %s to report that no controller is running", elapsed)
+	}
+}

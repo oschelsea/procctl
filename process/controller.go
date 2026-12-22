@@ -24,6 +24,9 @@ type Controller struct {
 	supervisors  map[string]*ProcessSupervisor
 	topo         []string
 	shuttingDown bool
+	// registry 与 newSupervisor 供配置重载时为新增或变更的进程创建 supervisor。
+	registry      *PidRegistry
+	newSupervisor func(config.ProcessSpec) *ProcessSupervisor
 
 	// waitReadyBackoff 是 waitReady 对 BACKOFF 状态的等待上限，默认 waitReadyBackoffGrace。
 	// 独立字段便于测试调整。
@@ -49,11 +52,15 @@ func NewController(specs []config.ProcessSpec, registry *PidRegistry) (*Controll
 		specs:            make(map[string]config.ProcessSpec, len(specs)),
 		supervisors:      make(map[string]*ProcessSupervisor, len(specs)),
 		topo:             topo,
+		registry:         registry,
 		waitReadyBackoff: waitReadyBackoffGrace,
+	}
+	c.newSupervisor = func(spec config.ProcessSpec) *ProcessSupervisor {
+		return NewProcessSupervisor(spec, nil, nil, c.registry)
 	}
 	for _, spec := range ownedSpecs {
 		c.specs[spec.Name] = spec
-		c.supervisors[spec.Name] = NewProcessSupervisor(spec, nil, nil, registry)
+		c.supervisors[spec.Name] = c.newSupervisor(spec)
 	}
 	return c, nil
 }
@@ -150,7 +157,16 @@ func (c *Controller) StartAll(ctx context.Context) []ProcessOperationResult {
 			c.addDependencyClosure(name, selected)
 		}
 	}
+	return c.startSelectedLocked(ctx, selected, nil)
+}
+
+// startSelectedLocked 按依赖层启动 selected 中的进程并等待就绪，同层并行；调用方须持有 opMu。
+// selected 必须对依赖封闭。blocked 中的进程不会被启动，直接以对应错误作为结果，依赖它们的进程随之失败。
+func (c *Controller) startSelectedLocked(ctx context.Context, selected map[string]bool, blocked map[string]error) []ProcessOperationResult {
 	for name := range selected {
+		if _, isBlocked := blocked[name]; isBlocked {
+			continue
+		}
 		if len(c.specs[name].Dependencies) > 0 {
 			if err := c.supervisors[name].waitForDependencies(ctx); err != nil {
 				slog.Warn("设置依赖等待状态失败", "name", name, "err", err)
@@ -164,6 +180,10 @@ func (c *Controller) StartAll(ctx context.Context) []ProcessOperationResult {
 		levelResults := make([]ProcessOperationResult, len(level))
 		var wg sync.WaitGroup
 		for i, name := range level {
+			if err, isBlocked := blocked[name]; isBlocked {
+				levelResults[i] = ProcessOperationResult{Name: name, Err: err}
+				continue
+			}
 			if err := c.dependencyFailure(name, failed); err != nil {
 				levelResults[i] = ProcessOperationResult{Name: name, Err: err}
 				c.notifyDependencyFailed(name, err)
@@ -373,6 +393,15 @@ func (c *Controller) waitReady(ctx context.Context, name string) error {
 				return fmt.Errorf("%s", snapshot.LastError)
 			}
 			return fmt.Errorf("进程状态为 %s", snapshot.Phase)
+		}
+		// never 策略下健康检查达到失败阈值后进程不会被重启，而是保持 RUNNING/UNHEALTHY 并继续探测。
+		// 该状态没有自动收敛路径，继续等待会让启动编排及其持有的操作门无限挂起。
+		// 其他策略在重启前也会短暂处于该状态，随后进入 STOPPING/BACKOFF，由下方的退避上限收敛。
+		if snapshot.Phase == PhaseRunning && snapshot.Health == HealthUnhealthy && c.specs[name].Restart.Policy == config.RestartNever {
+			if snapshot.LastError != "" {
+				return fmt.Errorf("进程 %s 健康检查连续失败（重启策略为 never，不会自动重启）: %s", name, snapshot.LastError)
+			}
+			return fmt.Errorf("进程 %s 健康检查连续失败（重启策略为 never，不会自动重启）", name)
 		}
 		// BACKOFF 表示进程崩溃后正在退避重试：无限重试（maxAttempts=-1）时
 		// 永不进入 FAILED，若不作限制会使依赖方与整个编排无限等待。

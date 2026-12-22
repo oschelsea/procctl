@@ -30,6 +30,11 @@ const (
 	PidRegistryFileName = "pids.json"
 	// StatusFileName 数据目录中的状态文件名。
 	StatusFileName = "status.json"
+	// ShutdownBudget 优雅关闭时停止全部受管进程的总预算。
+	// 外部服务管理器的停止超时（如 systemd 的 TimeoutStopSec）必须大于该值。
+	ShutdownBudget = 2 * time.Minute
+	// exitCodePanic 主流程因 panic 中止时的进程退出码，与 Go 运行时未捕获 panic 的退出码一致。
+	exitCodePanic = 2
 )
 
 // RunController 以交互模式或前台守护模式运行控制器（持有实例锁），返回进程退出码。
@@ -58,6 +63,10 @@ func RunController(configFile string, daemonMode bool, dir string) int {
 // ControllerRuntime 控制器运行期资源与优雅关闭逻辑。
 type ControllerRuntime struct {
 	controller *process.Controller
+	// configFile 控制器加载的配置文件（绝对路径），重载时重新读取。
+	configFile string
+	// reloadMu 把"读取配置文件 + 应用"作为整体串行化。
+	reloadMu   sync.Mutex
 	sw         *StatusWriter
 	rpcMu      sync.Mutex
 	rpcServer  *localrpc.Server
@@ -89,11 +98,18 @@ func NewControllerRuntime(configFile, dir string) (*ControllerRuntime, error) {
 		return nil, err
 	}
 	startCtx, cancelStart := context.WithCancel(context.Background())
-	sw := NewStatusWriter(controller, filepath.Join(dir, StatusFileName), configFile)
+	// 状态中报告绝对路径：stop/restart 未指定配置文件时会沿用这里报告的配置，
+	// status 的输出也不必再让人猜相对的是哪个目录。
+	reportedConfig := configFile
+	if abs, err := filepath.Abs(configFile); err == nil {
+		reportedConfig = abs
+	}
+	sw := NewStatusWriter(controller, filepath.Join(dir, StatusFileName), reportedConfig)
 	sw.Start()
 
 	rt := &ControllerRuntime{
 		controller:   controller,
+		configFile:   reportedConfig,
 		sw:           sw,
 		startBegan:   make(chan struct{}),
 		startDone:    make(chan struct{}),
@@ -138,6 +154,30 @@ func (rt *ControllerRuntime) StartProcesses() {
 	})
 }
 
+// Reload 重新读取控制器启动时使用的配置文件，并把变化应用到运行中的进程：
+// 只有新增、删除或配置有变化的进程受影响（规则见 process.Controller.Reload）。
+// 返回 error 表示配置文件未能加载或未通过校验，此时没有任何进程受影响。
+//
+// 占位符在这里重新解析，${LATEST_SEMANTIC_VERSION} 会取到新出现的版本；
+// 环境变量占位符取自控制器进程自身的环境，重载不会让它们变化。
+func (rt *ControllerRuntime) Reload(ctx context.Context) ([]process.ReloadResult, error) {
+	// 并发的两次重载若交错，较早读到的旧内容可能反而后生效。
+	rt.reloadMu.Lock()
+	defer rt.reloadMu.Unlock()
+	slog.Info("收到配置重载请求", "config", rt.configFile)
+	cfg, err := LoadConfig(rt.configFile)
+	if err != nil {
+		slog.Error("重载配置失败：配置文件未能加载，未做任何变更", "config", rt.configFile, "err", err)
+		return nil, err
+	}
+	results, err := rt.controller.Reload(ctx, cfg.Specs)
+	if err != nil {
+		slog.Error("重载配置被拒绝，未做任何变更", "config", rt.configFile, "err", err)
+		return nil, err
+	}
+	return results, nil
+}
+
 // DoShutdown 执行优雅关闭（信号、RPC 与服务停止共用，保证只执行一次）。
 func (rt *ControllerRuntime) DoShutdown() {
 	rt.shutdownOnce.Do(func() {
@@ -154,7 +194,7 @@ func (rt *ControllerRuntime) DoShutdown() {
 		}
 		close(rt.reportStopCh)
 		rt.sw.SetState("STOPPING")
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		ctx, cancel := context.WithTimeout(context.Background(), ShutdownBudget)
 		defer cancel()
 		// RPC 停止使用独立短超时：活跃 RPC 请求（如 start 等待依赖就绪）可能
 		// 长时间占用 handler goroutine，若共用主预算会耗尽进程停止时间。
@@ -174,10 +214,16 @@ func (rt *ControllerRuntime) DoShutdown() {
 }
 
 // start 组装信号处理、本机 RPC 与交互式 Shell 的运行流程。
-func start(configFile string, daemonMode bool, dir string, unlock func()) int {
-	defer recoverPanic("控制器主流程")
+func start(configFile string, daemonMode bool, dir string, unlock func()) (code int) {
+	var rt *ControllerRuntime
+	defer func() {
+		if r := recover(); r != nil {
+			code = abortOnPanic("控制器主流程", r, rt)
+		}
+	}()
 
-	rt, err := NewControllerRuntime(configFile, dir)
+	var err error
+	rt, err = NewControllerRuntime(configFile, dir)
 	if err != nil {
 		slog.Error("启动进程控制器失败", "err", err)
 		fmt.Fprintf(os.Stderr, "错误：启动进程控制器失败: %v\n", err)
@@ -227,6 +273,7 @@ func start(configFile string, daemonMode bool, dir string, unlock func()) int {
 	}
 
 	shell := cli.NewShell(rt.controller)
+	shell.SetReloader(rt.Reload)
 	shell.Run()
 	rt.DoShutdown()
 	return 0
@@ -235,6 +282,27 @@ func start(configFile string, daemonMode bool, dir string, unlock func()) int {
 // LoadConfig 加载控制器配置文件。
 func LoadConfig(configFile string) (*config.ControllerConfig, error) {
 	return config.NewConfigLoader().LoadFromFile(configFile)
+}
+
+// abortOnPanic 处理主流程中 recover 到的 panic：记录堆栈，尽力停止受管进程，返回非零退出码。
+//   - 不能以 0 退出：systemd 的 Restart=on-failure 等外部管理器靠退出码判断异常，
+//     脚本也会把 0 当作正常停止。
+//   - 必须执行关闭流程：否则仍在运行的受管进程会在控制器退出后成为无人看管的孤儿进程。
+//
+// rt 为 nil 表示 panic 发生在运行期资源创建完成之前，此时没有需要停止的进程。
+func abortOnPanic(scope string, recovered any, rt *ControllerRuntime) int {
+	slog.Error("捕获到未处理 panic，控制器即将异常退出",
+		"scope", scope,
+		"panic", recovered,
+		"stack", string(debug.Stack()),
+	)
+	if rt != nil {
+		func() {
+			defer recoverPanic(scope + "（异常退出前的关闭流程）")
+			rt.DoShutdown()
+		}()
+	}
+	return exitCodePanic
 }
 
 // recoverPanic 兜底捕获 panic 并将堆栈写入结构化日志。

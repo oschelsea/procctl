@@ -25,10 +25,10 @@ type ProcessStatusEntry struct {
 	Health        process.HealthState  `json:"health"`
 	PID           int                  `json:"pid"`
 	Generation    uint64               `json:"generation"`
-	StartedAt     time.Time            `json:"startedAt,omitempty"`
+	StartedAt     time.Time            `json:"startedAt,omitzero"`
 	UpdatedAt     time.Time            `json:"updatedAt"`
 	RestartCount  int                  `json:"restartCount"`
-	NextRestartAt time.Time            `json:"nextRestartAt,omitempty"`
+	NextRestartAt time.Time            `json:"nextRestartAt,omitzero"`
 	LastExit      *process.ExitInfo    `json:"lastExit,omitempty"`
 	LastError     string               `json:"lastError,omitempty"`
 }

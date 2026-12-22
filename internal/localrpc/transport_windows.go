@@ -18,6 +18,11 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+// pipeAbsentGrace 管道不存在时继续重试的时长。
+// 管道不存在通常意味着控制器没有运行，应尽快告知调用方，而不是重试到请求超时；
+// 保留很短的重试只是为了越过服务端在两次 Accept 之间可能没有任何管道实例的瞬间。
+const pipeAbsentGrace = 200 * time.Millisecond
+
 func pipePath(dataDir string) (string, error) {
 	abs, err := filepath.Abs(dataDir)
 	if err != nil {
@@ -82,7 +87,8 @@ func createNamedPipeInstance(name string, sa *windows.SecurityAttributes, first 
 	return windows.CreateNamedPipe(
 		namePtr,
 		openMode,
-		windows.PIPE_TYPE_BYTE|windows.PIPE_READMODE_BYTE|windows.PIPE_WAIT,
+		// PIPE_REJECT_REMOTE_CLIENTS：本机 RPC 不接受经 SMB 发起的远程连接。
+		windows.PIPE_TYPE_BYTE|windows.PIPE_READMODE_BYTE|windows.PIPE_WAIT|windows.PIPE_REJECT_REMOTE_CLIENTS,
 		255,
 		64*1024,
 		64*1024,
@@ -203,6 +209,7 @@ func dial(ctx context.Context, dataDir string) (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
+	var absentSince time.Time
 	for {
 		handle, err := windows.CreateFile(
 			namePtr,
@@ -210,13 +217,25 @@ func dial(ctx context.Context, dataDir string) (net.Conn, error) {
 			0,
 			nil,
 			windows.OPEN_EXISTING,
-			windows.FILE_FLAG_OVERLAPPED,
+			// SECURITY_IDENTIFICATION：管道名可由数据目录推算，控制器未运行时可能被本机其他用户抢先创建。
+			// 限制模拟级别后，对端即使是冒充的服务端也只能识别调用者身份，不能以其身份执行操作。
+			windows.FILE_FLAG_OVERLAPPED|windows.SECURITY_SQOS_PRESENT|windows.SECURITY_IDENTIFICATION,
 			0,
 		)
 		if err == nil {
 			return newPipeConn(handle, name)
 		}
-		if err != windows.ERROR_PIPE_BUSY && err != windows.ERROR_FILE_NOT_FOUND {
+		switch err {
+		case windows.ERROR_PIPE_BUSY:
+			// 管道存在但暂无空闲实例：控制器在运行，继续等待直到请求超时。
+			absentSince = time.Time{}
+		case windows.ERROR_FILE_NOT_FOUND:
+			if absentSince.IsZero() {
+				absentSince = time.Now()
+			} else if time.Since(absentSince) >= pipeAbsentGrace {
+				return nil, fmt.Errorf("本机 RPC 管道不存在（控制器未运行）: %w", err)
+			}
+		default:
 			return nil, err
 		}
 		timer := time.NewTimer(50 * time.Millisecond)

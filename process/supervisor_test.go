@@ -296,7 +296,9 @@ func (p *scriptedProbe) Probe(ctx context.Context, spec config.HealthSpec) error
 	}
 }
 
-func TestSupervisorMarksTransientHealthFailureUnknown(t *testing.T) {
+// 已经 HEALTHY 的实例在未达到 failureThreshold 前不因单次探测失败变为未就绪，
+// 失败原因仍可从 lastError 看到。
+func TestSupervisorKeepsHealthyOnTransientHealthFailure(t *testing.T) {
 	spec := supervisorTestSpec(t, "transient-health", "sleep")
 	spec.Health = config.HealthSpec{
 		Type:             config.HealthTCP,
@@ -314,12 +316,159 @@ func TestSupervisorMarksTransientHealthFailureUnknown(t *testing.T) {
 	if err := s.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
+	// 第二次探测失败后 lastError 才会出现；此时健康状态必须仍是 HEALTHY。
+	transient := waitSnapshot(t, s, 2*time.Second, func(snapshot ProcessSnapshot) bool {
+		return snapshot.LastError == "transient"
+	})
+	if transient.Phase != PhaseRunning || transient.Health != HealthHealthy || !transient.Ready() {
+		t.Fatalf("single probe failure below threshold changed readiness: %+v", transient)
+	}
+	if err := s.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// 从未通过检查的实例在达到阈值前保持 UNKNOWN，首次成功后才变为 HEALTHY。
+func TestSupervisorHealthStaysUnknownUntilFirstSuccess(t *testing.T) {
+	spec := supervisorTestSpec(t, "first-success", "sleep")
+	spec.Health = config.HealthSpec{
+		Type:             config.HealthTCP,
+		InitialDelay:     time.Millisecond,
+		Interval:         10 * time.Millisecond,
+		Timeout:          5 * time.Second,
+		FailureThreshold: 3,
+	}
+	probe := &scriptedProbe{results: make(chan error, 2)}
+	probe.results <- errors.New("not listening")
+	s := NewProcessSupervisor(spec, nil, probe, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := s.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	pending := waitSnapshot(t, s, 2*time.Second, func(snapshot ProcessSnapshot) bool {
+		return snapshot.LastError == "not listening"
+	})
+	if pending.Phase != PhaseStarting || pending.Health != HealthUnknown || pending.Ready() {
+		t.Fatalf("instance that never passed a probe must stay STARTING/UNKNOWN: %+v", pending)
+	}
+	probe.results <- nil
 	waitSnapshot(t, s, 2*time.Second, func(snapshot ProcessSnapshot) bool {
-		return snapshot.Phase == PhaseRunning && snapshot.Health == HealthUnknown && snapshot.LastError == "transient"
+		return snapshot.Ready() && snapshot.Health == HealthHealthy && snapshot.LastError == ""
 	})
 	if err := s.Close(ctx); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// 启动慢的实例：启动宽限期内探测失败不计入 failureThreshold，不会被判定为不健康而重启；
+// 宽限期内一旦通过检查即就绪。这里阈值为 1，没有宽限期时第一次失败就会触发重启。
+func TestSupervisorStartPeriodIgnoresFailuresBeforeFirstSuccess(t *testing.T) {
+	spec := supervisorTestSpec(t, "slow-start", "sleep")
+	spec.Health = config.HealthSpec{
+		Type:             config.HealthTCP,
+		InitialDelay:     time.Millisecond,
+		StartPeriod:      time.Minute,
+		Interval:         10 * time.Millisecond,
+		Timeout:          5 * time.Second,
+		FailureThreshold: 1,
+	}
+	probe := &scriptedProbe{results: make(chan error, 8)}
+	for i := 0; i < 5; i++ {
+		probe.results <- errors.New("still booting")
+	}
+	s := NewProcessSupervisor(spec, nil, probe, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := s.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// 五次失败全部被消费后实例仍是第一代、仍在启动中。
+	deadline := time.Now().Add(3 * time.Second)
+	for len(probe.results) > 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(50 * time.Millisecond)
+	booting := s.Snapshot()
+	if booting.Phase != PhaseStarting || booting.Health != HealthUnknown || booting.Generation != 1 || booting.RestartCount != 0 {
+		t.Fatalf("failures inside the start period must not count: %+v", booting)
+	}
+	if booting.LastError != "still booting" {
+		t.Fatalf("the reason the instance is not ready yet should stay visible: %+v", booting)
+	}
+	probe.results <- nil
+	ready := waitSnapshot(t, s, 2*time.Second, func(snapshot ProcessSnapshot) bool { return snapshot.Ready() })
+	if ready.Generation != 1 || ready.PID != booting.PID {
+		t.Fatalf("instance was restarted during its start period: %+v", ready)
+	}
+	if err := s.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// 宽限期只保护“还没通过过检查”的实例：通过之后的失败照常按 failureThreshold 计数。
+func TestSupervisorStartPeriodEndsAtFirstSuccess(t *testing.T) {
+	spec := supervisorTestSpec(t, "start-period-ends", "sleep")
+	spec.Restart.Policy = config.RestartNever
+	spec.Health = config.HealthSpec{
+		Type:             config.HealthTCP,
+		InitialDelay:     time.Millisecond,
+		StartPeriod:      time.Minute,
+		Interval:         10 * time.Millisecond,
+		Timeout:          5 * time.Second,
+		FailureThreshold: 1,
+	}
+	probe := &scriptedProbe{results: make(chan error, 2)}
+	probe.results <- nil
+	probe.results <- errors.New("went down")
+	s := NewProcessSupervisor(spec, nil, probe, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := s.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	waitSnapshot(t, s, 2*time.Second, func(snapshot ProcessSnapshot) bool {
+		return snapshot.Phase == PhaseRunning && snapshot.Health == HealthUnhealthy
+	})
+	if err := s.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// 宽限期结束后仍未就绪的实例，从那时起按 failureThreshold 计数。
+func TestSupervisorCountsFailuresAfterStartPeriodExpires(t *testing.T) {
+	spec := supervisorTestSpec(t, "start-period-expired", "sleep")
+	spec.Restart.Policy = config.RestartNever
+	spec.Health = config.HealthSpec{
+		Type:             config.HealthTCP,
+		InitialDelay:     time.Millisecond,
+		StartPeriod:      300 * time.Millisecond,
+		Interval:         20 * time.Millisecond,
+		Timeout:          5 * time.Second,
+		FailureThreshold: 2,
+	}
+	s := NewProcessSupervisor(spec, nil, alwaysFailingProbe{}, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	started := time.Now()
+	if err := s.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	waitSnapshot(t, s, 3*time.Second, func(snapshot ProcessSnapshot) bool {
+		return snapshot.Health == HealthUnhealthy
+	})
+	if elapsed := time.Since(started); elapsed < 300*time.Millisecond {
+		t.Fatalf("instance became UNHEALTHY after %s, inside its 300ms start period", elapsed)
+	}
+	if err := s.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type alwaysFailingProbe struct{}
+
+func (alwaysFailingProbe) Probe(context.Context, config.HealthSpec) error {
+	return errors.New("not listening")
 }
 
 func TestSupervisorRestartNeverDoesNotKillUnhealthyProcess(t *testing.T) {
@@ -730,4 +879,28 @@ func waitSnapshot(t *testing.T, s *ProcessSupervisor, timeout time.Duration, pre
 	}
 	t.Fatalf("snapshot condition not reached: %+v", s.Snapshot())
 	return ProcessSnapshot{}
+}
+
+// 重复关闭（或对已关闭的控制器再次执行关闭）必须立即返回：事件循环退出后信箱仍可写入，
+// 若把请求投进无人处理的信箱，就会白等到强杀与回收两段超时结束（各 10 秒）。
+func TestSupervisorCloseTwiceReturnsImmediately(t *testing.T) {
+	s := NewProcessSupervisor(supervisorTestSpec(t, "close-twice", "sleep"), nil, nil, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := s.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// 随机选择分支的问题要多试几次才稳定暴露。
+	for attempt := 0; attempt < 8; attempt++ {
+		started := time.Now()
+		if err := s.Close(ctx); err != nil {
+			t.Fatalf("second close failed: %v", err)
+		}
+		if elapsed := time.Since(started); elapsed > 2*time.Second {
+			t.Fatalf("closing an already closed supervisor took %s", elapsed)
+		}
+	}
 }

@@ -2,8 +2,10 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -87,4 +89,17 @@ func newAppTestController(t *testing.T, specs ...config.ProcessSpec) *process.Co
 		controller.Shutdown(ctx)
 	})
 	return controller
+}
+
+// 状态文件中从未启动过的进程不应带有零值时间占位。
+func TestProcessStatusEntryOmitsZeroTimes(t *testing.T) {
+	data, err := json.Marshal(ProcessStatusEntry{Name: "never-started"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{"startedAt", "nextRestartAt"} {
+		if strings.Contains(string(data), field) {
+			t.Fatalf("zero time leaked into status JSON (%s): %s", field, data)
+		}
+	}
 }

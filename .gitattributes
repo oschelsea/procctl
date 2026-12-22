@@ -1,0 +1,6 @@
+# 脚本的行尾必须与运行它的平台一致，不能随检出机器的 core.autocrlf 设置变化：
+# 在 Windows 上检出的 .sh 若带 CRLF，拷到 Linux 后会因找不到解释器 "bash\r" 而无法执行；
+# .bat/.cmd 用 LF 行尾时 cmd.exe 解析标签和多行代码块会出错。
+*.sh  text eol=lf
+*.bat text eol=crlf
+*.cmd text eol=crlf

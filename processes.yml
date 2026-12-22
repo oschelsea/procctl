@@ -26,6 +26,9 @@ processes:
       timeout: 5s
     output:
       redirect: false
+      # stdoutFile: logs/console-service.log
+      # maxSize: 100MB # 启动实例时输出文件已达到该大小则先归档；不写或 0 表示不归档
+      # maxBackups: 5 # 每个输出文件保留的归档数
 
   - name: port-service
     displayName: HTTP 端口服务
@@ -51,6 +54,7 @@ processes:
       address: 127.0.0.1:8080
       path: /health
       initialDelay: 5s
+      # startPeriod: 30s # 启动宽限期：期间尚未通过过检查的实例，探测失败不计入 failureThreshold
       interval: 10s
       timeout: 5s
       failureThreshold: 6

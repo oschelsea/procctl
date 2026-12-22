@@ -23,6 +23,13 @@ go build -o example/test_port_service ./example/test_port_service
 ./procctl stop
 ./procctl restart processes.yml
 
+# 控制器保持运行，只操作单个受管进程
+./procctl ctl status
+./procctl ctl restart <进程名>
+
+# 改完配置后重新加载：只处理新增、删除或有变化的进程
+./procctl reload
+
 # 前台交互模式
 ./procctl processes.yml
 
@@ -68,6 +75,7 @@ processes:
       address: 127.0.0.1:8080
       path: /health
       initialDelay: 5s
+      startPeriod: 0s # 启动宽限期，0 表示不启用
       interval: 10s
       timeout: 3s
       failureThreshold: 3
@@ -82,6 +90,8 @@ processes:
       stdoutFile: logs/stdout.log
       stderrFile: logs/stderr.log
       redirectErrorToStdout: false
+      maxSize: 100MB # 启动实例时文件已达到该大小则先归档，0 表示不归档
+      maxBackups: 5 # 每个输出文件保留的归档数
 
     cleanup:
       commandLineKeywords: [webapp]
@@ -90,11 +100,31 @@ processes:
 
 完整示例见 [processes.yml](./processes.yml)。配置会严格拒绝未知字段，避免拼写错误被静默忽略。
 
+`priority` 只是同一依赖层级内的排序键：数值小的排在前面，影响的是启动日志和编排结果的顺序。同一层级的进程并行启动，`priority` 不保证先后，更不会等前一个就绪；需要“A 就绪后再启动 B”时必须用 `dependencies` 声明。
+
+健康检查的时间参数：
+
+- `initialDelay`：实例启动后等待多久开始第一次探测。
+- `interval` / `timeout`：两次探测的间隔，以及单次探测的超时。
+- `failureThreshold`：连续失败多少次判定为 `UNHEALTHY`。
+- HTTP 探测以状态行为准：`2xx` 为成功。状态行还没收完连接就超时或被重置的，按探测失败处理并报告实际的网络错误，不会拿半截内容判定。
+- `startPeriod`：启动宽限期，默认 `0`（不启用）。实例启动后的这段时间内，只要还没有通过过一次健康检查，探测失败就不计入 `failureThreshold`，也就不会因为启动慢被判定为不健康而重启；期间一旦探测成功立即就绪，此后的失败照常计数。宽限期结束仍未就绪的，从那时起按 `failureThreshold` 计数。启动耗时长或波动大的服务（JVM、需要预热缓存等）应配置它，而不是放大 `initialDelay`（会推迟快速启动时的就绪）或 `failureThreshold`（会拖慢运行期故障的发现）。
+
+进程输出文件（`output.redirect: true`）：
+
+- `stdoutFile` / `stderrFile` 由受管进程直接持有并以追加方式写入，控制器不经手输出内容，因此控制器重启或崩溃不影响受管进程继续写输出。
+- `maxSize`：归档阈值，默认 `0`（不归档，文件一直追加）。可写字节数，或带单位的大小（`512KB`、`100MB`、`2GB`，按 1024 进位）。
+- `maxBackups`：每个输出文件保留的归档数，默认 `5`；设置了 `maxSize` 时至少为 `1`。
+- 归档只发生在**启动实例时**：文件已达到 `maxSize` 就先改名归档（`stdout.log` → `stdout.1.log`，原有归档依次后移，超出 `maxBackups` 的最旧一份被删除），再写新文件。运行期间文件被进程占用，不会滚动，长期不重启的实例其输出文件可以超过 `maxSize`。需要在运行中或按时间滚动时，应由应用自己的日志框架负责。
+- 归档失败（例如文件被其他程序占用）只记录 WARN，实例照常启动并继续向原文件追加。
+
 ### 占位符
 
 字符串支持 `${key}` 和 `${key:default}`，解析顺序为环境变量、内置变量、默认值。内置变量包括 `user.dir`、`user.home`、`file.separator`、`path.separator`。
 
 `${LATEST_SEMANTIC_VERSION}` 会在进程工作目录中选择最大语义版本文件，可用于命令、参数、工作目录、环境变量、关闭命令及输出路径。注释中的占位符不会被解析。
+
+占位符在加载配置时解析：控制器启动时一次，之后每次 `procctl reload` 重新解析一次。放入新版本文件后执行 `reload`，引用 `${LATEST_SEMANTIC_VERSION}` 的进程会被识别为配置有变化并按新版本重启。
 
 进程还可通过 `<NAME>_ENABLED` 环境变量覆盖启用状态，例如 `web-app` 对应 `WEB_APP_ENABLED`。
 
@@ -111,7 +141,11 @@ processes:
 - `BACKOFF`：崩溃后等待退避重启。
 - `FAILED`：启动、依赖或重试预算耗尽。
 
-期望状态独立表示为 `UP`/`DOWN`，健康状态为 `DISABLED`、`UNKNOWN`、`HEALTHY`、`UNHEALTHY`。
+期望状态独立表示为 `UP`/`DOWN`，健康状态为 `DISABLED`、`UNKNOWN`、`HEALTHY`、`UNHEALTHY`：
+
+- `UNKNOWN`：实例启动后尚未通过过一次健康检查。配置了 `health.startPeriod` 时，宽限期内的探测失败不计数，实例保持 `STARTING`/`UNKNOWN`。
+- `HEALTHY`：最近一次成功之后，连续失败次数未达到 `failureThreshold`。单次探测失败不会改变健康状态和就绪判定，失败原因记录在 `lastError` 中，下一次成功后清除。
+- `UNHEALTHY`：连续失败达到 `failureThreshold`。`on-failure`/`always` 随即进入重启流程；`never` 保持运行并继续探测，恢复后回到 `HEALTHY`。
 
 关键保证：
 
@@ -120,6 +154,8 @@ processes:
 - 每次健康检查、重启和停止操作使用独立 token；即使底层探测不及时响应 context，取消后的结果也不能回写状态。
 - 手动 `stop` 会取消退避和健康检查，并覆盖尚未完成的 `start`/`restart`。
 - 启动按依赖层级并行；某层依赖未就绪时，下游不会启动。关闭按拓扑逆序执行。
+- 启动编排一定会收敛：进程持续退避超过 3 分钟，或 `never` 策略的进程健康检查达到失败阈值（进程保持运行并继续探测），都按未就绪处理，其下游标记为 `FAILED`。
+- 关闭请求（信号、RPC `shutdown`、服务停止）会立即取消仍在进行的启动编排，不必等待进程就绪。
 - Controller 操作使用全局串行门，关闭开始后拒绝新的启动和重启。
 
 ## 自动重启
@@ -154,6 +190,19 @@ min(maxDelay, initialDelay × multiplier^(n-1))
 
 随后应用 `±jitter` 随机扰动，降低多个进程同时崩溃时的重启惊群。实例稳定运行达到 `resetAfter` 后重试计数归零。手动 `start`/`restart` 也会重置计数。
 
+### 主进程自行退出后留下的子进程
+
+受管进程（主进程）不是被控制器停止、而是自己退出或崩溃时，它启动的子进程不会跟着结束。控制器的处理是：
+
+- 主进程退出时记下仍在运行的子进程（PID 和创建时间），输出 WARN 日志并写入 `pids.json`。此时**不终止**它们：“启动脚本拉起服务后自己结束”是常见用法，被留下的正是真实服务。
+- **再次启动该进程之前**（自动重启、手动 `start`/`restart`、重载后重新启动）先终止这些残留进程，再启动新实例，避免旧的子进程占着端口和文件导致新实例反复启动失败。终止通常立即完成；残留进程不响应时约 2 秒后强制终止。
+- **停止该进程时**（`stop`/`ctl stop <name>`、`stop-all`、关闭控制器）把它们一并停掉，与停止一个运行中的实例同等对待：配置了 `shutdown.command` 就先执行它并在 `shutdown.timeout` 内等待它们退出，否则发送终止信号后等待 `shutdown.timeout`，到期仍存活的强制终止。期间进程状态显示为 `STOPPING`。有残留进程未能终止时这次停止报错，记录保留，再次停止或下次启动时继续处理。
+- 既没有再次启动、也没有被停止时（`never` 策略、`on-failure` 下以退出码 `0` 结束、重试次数用尽），残留进程保持运行。
+- 控制器异常退出、来不及执行停止流程时，残留进程由控制器下次启动时（或控制器未运行时执行 `procctl stop`）的遗留进程清理按 `pids.json` 中的记录终止。
+- 主进程还在运行时的停止不涉及上述记录：停止流程本身就会终止整棵进程树。
+
+识别范围：Windows 上从已退出的主进程按父子关系向下查找；Unix 上是主进程所在进程组的成员。Unix 上自行脱离进程组的子进程（`setsid`、双重 fork 的守护进程）无法识别，需要用 `cleanup.commandLineKeywords` 兜底。
+
 ## 控制与状态
 
 后台守护（`procctl start` 拉起）与前台守护（`--daemon`）是同一运行模式，都通过本机 RPC 接收命令：
@@ -161,14 +210,14 @@ min(maxDelay, initialDelay × multiplier^(n-1))
 - Linux/Unix：数据目录下权限为 `0600` 的 Unix socket。
 - Windows：仅 SYSTEM、Administrators 和当前所有者可访问的 named pipe。
 
-前台交互模式（不带参数）不启动 RPC 服务，交互命令直接在进程内执行。CLI 的 `start`、`stop`、`restart`、`status` 以 RPC 为权威通道。每个连接只承载一个 JSON 请求/响应；`status.json` 仅作为外部监控和 RPC 不可用时的最后快照，不再承担控制职责。
+前台交互模式（不带参数）不启动 RPC 服务，交互命令直接在进程内执行。CLI 的 `start`、`stop`、`restart`、`reload`、`status`、`ctl` 以 RPC 为权威通道。每个连接只承载一个 JSON 请求/响应；`status.json` 仅作为外部监控和 RPC 不可用时的最后快照，不再承担控制职责。
 
-`status.json` 的 `schemaVersion` 为 `2`，包含 Controller 状态及每个进程的 phase、desired state、health、PID、generation、重启次数、下次重启时间、最后退出和最后错误。状态写入协程可等待关闭，最终 `STOPPED` 快照不会被周期写入覆盖。
+`status.json` 的 `schemaVersion` 为 `2`，包含 Controller 状态及每个进程的 phase、desired state、health、PID、generation、重启次数、下次重启时间、最后退出和最后错误。尚未发生的时间（从未启动过的进程的 `startedAt`、没有待执行重启时的 `nextRestartAt`）不会出现在 JSON 中，而不是输出 `0001-01-01T00:00:00Z` 占位。`configFile` 为绝对路径。状态写入协程可等待关闭，最终 `STOPPED` 快照不会被周期写入覆盖。
 
 数据目录默认是 `data/`，可用 `DATA_DIR` 环境变量修改：
 
 - `.procctl.lock`：单实例和离线清理互斥锁。
-- `pids.json`：PID、generation、Controller 实例 ID 和命令指纹。
+- `pids.json`：PID、操作系统报告的进程创建时间、generation、Controller 实例 ID 和命令指纹；以及主进程自行退出后留下的子进程（见「自动重启」）。
 - `status.json`：schema 2 监控快照。
 - Unix 下的 `procctl.sock`：本机 RPC 端点。
 
@@ -176,15 +225,41 @@ min(maxDelay, initialDelay × multiplier^(n-1))
 
 Controller 启动前以及离线执行 `stop` 时会清理上次异常退出留下的进程：
 
-1. 优先使用 PID 注册表，并校验创建时间和命令指纹，降低 PID 复用误杀风险。
+1. 优先使用 PID 注册表。启动实例时登记 PID 和操作系统报告的进程创建时间，清理时两者都一致才认定是当初启动的那个实例，以此排除 PID 复用。主进程自行退出后登记的残留子进程按同样的方式校验和终止。
 2. 可使用显式配置的 `cleanup.commandLineKeywords` 兜底。
 3. 端口匹配默认只告警；只有显式设置 `cleanup.byPort: true` 才允许按端口终止。
 
-注册表来源按整棵进程树终止；关键字或端口来源默认只终止匹配进程。无法验证进程创建时间时会选择跳过，而不是信任可能已复用的 PID。遗留进程不会被新 Controller 收养，而是验证、终止后按正常生命周期重新启动。
+注册表的身份校验不依赖可执行文件路径和命令行，因此以下情况的遗留实例同样会被清理：
+
+- 通过脚本启动（`.sh`、`.bat`/`.cmd`），实际可执行文件是解释器。
+- 遗留实例启动之后修改过 `exec.command`、参数，或 `${LATEST_SEMANTIC_VERSION}` 解析到了新版本。
+- 进程已被禁用（`enabled: false`）或已从配置中删除：新 Controller 不会再接管它，上次启动的实例会在清理阶段终止。
+
+关键字匹配的是命令行文本，而控制器及其启动链的命令行里通常带有产品目录。为避免关键字取自目录名时误伤，以下进程即使匹配也会跳过（并输出一条 INFO 日志）：控制器自身、它的祖先进程（启动脚本、调用它的 shell 等）、以及其他正在运行的 `procctl`（例如正在等待启动结果的 `procctl start`）。
+
+一次清理中，系统进程列表和 TCP 监听表各自最多枚举一次并由所有进程配置共用，没有配置关键字或端口匹配时不做枚举。
+
+注册表来源按整棵进程树终止；关键字或端口来源默认只终止匹配进程。无法读取进程创建时间或创建时间不一致时会跳过并输出 WARN 日志（含进程名和 PID），而不是信任可能已复用的 PID。遗留进程不会被新 Controller 收养，而是验证、终止后按正常生命周期重新启动。
+
+旧版本写入的注册记录没有创建时间，升级后的第一次清理仍按“登记时刻与创建时间接近、命令行与当前配置一致”校验；校验不通过时同样输出 WARN 并跳过，需要手动确认和终止。
 
 ## 优雅关闭与进程树
 
-若配置 `shutdown.command`，Supervisor 会先执行它并等待 `shutdown.timeout`；目标仍存活时再终止进程树。Windows 使用 `taskkill /T` 后必要时 `/F`，Unix 使用独立进程组的 `SIGTERM`/`SIGKILL`。
+`shutdown.timeout` 是留给实例优雅退出的总时长：
+
+- 配置了 `shutdown.command`：Supervisor 先执行它，并在 `shutdown.timeout` 内等待实例退出；到期仍存活时发送终止信号，再保留 2 秒后强制终止。
+  - 命令以非零状态结束时记录 WARN，仍按上述流程等待：有些关闭方式本来如此（例如请求发出后服务端立即断开连接）。
+  - 命令根本无法执行（不存在、没有执行权限）时记录 WARN，不再空等，直接发送终止信号，并把 `shutdown.timeout` 的剩余时长留给信号之后的等待。
+- 未配置 `shutdown.command`：直接发送终止信号，在 `shutdown.timeout` 内等待整棵进程树退出，到期才强制终止。
+
+终止信号因平台而异：
+
+- Unix：向独立进程组发送 `SIGTERM`，强制终止使用 `SIGKILL`。
+- Windows：`taskkill /T` 向进程树的顶层窗口发送关闭请求，GUI 程序可以收到；控制台程序通常收不到（取决于系统的控制台宿主），此时不做等待，直接 `taskkill /T /F` 强制终止。需要优雅停止 Windows 上的控制台服务时，必须配置 `shutdown.command`。`taskkill` 和 `shutdown.command` 都以无窗口方式运行，后台控制器执行它们时不会在桌面上闪出控制台窗口。
+
+主进程退出后，进程树中残留的子进程最多再保留 2 秒就会被强制终止。用 shell 脚本包装启动、且脚本先于真实服务退出时会受此限制；应直接配置真实可执行文件，或在脚本中用 `exec` 启动服务。
+
+停止时实例的主进程已经自行退出、只剩它启动的进程在运行的，同样按本节的流程停止这些进程，见「主进程自行退出后留下的子进程」。
 
 停止只有在 `Wait` 确认实例退出后才进入 `STOPPED`。终止调用报错或确认超时会进入 `STOP_FAILED` 并保留 PID 注册记录，避免“状态显示已停止但进程仍运行”。
 
@@ -201,17 +276,27 @@ Controller 启动前以及离线执行 `stop` 时会清理上次异常退出留�
 | 维度 | 前台交互模式 | 前台守护模式（`--daemon`） |
 | --- | --- | --- |
 | 交互 Shell | 有，命令在进程内直接执行 | 无 |
-| 本机 RPC 服务 | 不启动，外部 `start`/`stop`/`status`/`restart` 无法连接 | 启动，外部命令可用 |
+| 本机 RPC 服务 | 不启动，外部 `start`/`stop`/`status`/`restart`/`reload`/`ctl` 无法连接 | 启动，外部命令可用 |
 | 主动退出 | `exit`/`quit` 或 stdin 关闭 | RPC `shutdown` 请求 |
+| 逐进程控制 | Shell 内的 `start`/`stop`/`restart <name>` | 另开终端执行 `procctl ctl ...` |
+| 配置重载 | Shell 内的 `reload` | 另开终端执行 `procctl reload` |
 | 典型用途 | 手动观察与逐进程控制 | 前台观察输出、调试 |
 
 两种前台模式收到首个 `SIGINT`/`SIGTERM` 都会优雅关闭，再次收到信号则强制退出。
+
+控制器主流程发生未预期的 panic 时，会记录堆栈、按正常关闭流程停止受管进程，并以退出码 `2` 结束，systemd 的 `Restart=on-failure` 会据此重新拉起。
 
 ```text
 procctl start [config.yml]
 procctl stop [config.yml] [--force]
 procctl status
 procctl restart [config.yml] [--force]
+procctl reload                    # 重新读取配置，只处理新增、删除或有变化的进程
+procctl ctl status [name]         # 以下 ctl 命令作用于运行中控制器的受管进程
+procctl ctl start <name>
+procctl ctl stop <name>
+procctl ctl restart <name>
+procctl ctl stop-all
 procctl [config.yml]              # 前台交互模式
 procctl [config.yml] --daemon     # 前台守护模式
 procctl install | uninstall
@@ -219,15 +304,66 @@ procctl install | uninstall
 
 `[config.yml]` 是配置文件路径的占位符，可省略：省略时默认加载当前目录下的 `processes.yml`，不存在则回退到 `config.yml`。仓库根目录自带 `processes.yml`，因此快速开始中 `./procctl processes.yml` 与省略参数等价。
 
-交互模式在 Shell 内支持 `status [name]`、`list`、`start <name>`、`stop <name>`、`restart <name>`、`stop-all`、`exit`/`quit`。
+`stop` 和 `restart` 省略配置文件、且控制器正在运行时，沿用控制器实际加载的那一份配置（`procctl status` 会显示其路径），而不是当前目录下的默认配置：用 `procctl start custom.yml` 启动的产品，之后直接 `procctl restart` 仍以 `custom.yml` 重启，`stop --force` 也按它清理受管进程。命令行显式指定的配置文件始终优先。
+
+`start` 和 `restart` 会先在本地校验配置，有误时直接报出原因并以退出码 `1` 结束，不会拉起后台控制器；`restart` 的校验发生在停止之前，配置有误时当前运行状态保持不变。
+
+`start`、`restart` 的退出码反映进程的实际结果，脚本和部署工具可以据此判断：
+
+| 退出码 | 含义 |
+| --- | --- |
+| `0` | 控制器已运行，所有应运行的进程均已就绪 |
+| `1` | 控制器未能启动（配置无效、控制器进程启动后随即退出、RPC 不可用等），或产品已登记为系统服务 |
+| `2` | 命令行用法错误 |
+| `3` | 控制器已运行、启动编排已结束，但有进程未就绪（启动失败、等待重试或健康检查未通过）；控制器会继续按重启策略处理它们 |
+| `4` | 控制器已运行，但等待 60 秒后启动编排仍未结束（进程还在等待依赖或健康检查）；控制器继续在后台启动，可用 `procctl status` 查看 |
+
+未就绪的进程名会列在输出中。“应运行的进程”指已启用且期望状态为 `UP` 的进程；`autoStart: false` 的进程和正常结束的一次性任务不计入。控制器已在运行时执行 `start` 不会重复拉起，退出码同样按当前进程状态给出。
+
+交互模式在 Shell 内支持 `status [name]`、`list`、`start <name>`、`stop <name>`、`restart <name>`、`stop-all`、`reload`、`exit`/`quit`。
+
+后台运行（`procctl start`、`--daemon`、系统服务）时没有交互 Shell，用 `procctl ctl` 对单个受管进程执行同样的操作，控制器本身保持运行：`ctl start|stop|restart <name>`、`ctl stop-all`、`ctl status [name]`。命令会等待操作完成（单个进程最长约 2 分钟，`stop-all` 最长约 5 分钟），成功返回 `0`，失败返回 `1` 并输出原因，用法错误返回 `2`。`ctl stop` 停止的进程期望状态变为 `DOWN`，不会被自动重启，直到再次 `ctl start`。注意 `procctl stop` 与 `procctl ctl stop <name>` 的区别：前者停止控制器和全部受管进程，后者只停止一个进程。
+
+### 配置重载
+
+`procctl reload` 让运行中的控制器重新读取配置文件并应用变化，控制器和没有变化的进程都保持运行。交互模式下对应 Shell 的 `reload` 命令。
+
+重新读取的是控制器启动时使用的那个配置文件（`procctl status` 会显示其路径）。要换成另一个文件应使用 `procctl restart <新配置>`；`reload` 后面跟了另一个配置文件会直接报错。占位符在重载时重新解析，`${LATEST_SEMANTIC_VERSION}` 会取到新放进去的版本；环境变量占位符和 `<NAME>_ENABLED` 取自控制器进程自身的环境，重载不会改变它们。
+
+控制器按解析后的结果逐个进程比较新旧配置，任何一个字段不同都算有变化：
+
+| 进程 | 处理 |
+| --- | --- |
+| 配置未变 | 不受影响，实例保持运行 |
+| 新增 | 加入管理；`enabled` 且 `autoStart` 的立即启动 |
+| 配置有变化 | 停止旧实例。重载前处于应运行状态（`desired=UP`）的按新配置重新启动；原本停着的保持停止，除非这次把它从禁用改为启用，或把 `autoStart` 从 `false` 改为 `true`。新配置中 `enabled: false` 的不会启动 |
+| 已删除 | 停止实例并移出管理，它的上一实例留下的子进程也一并终止 |
+
+- 停止按旧依赖关系的逆序进行，启动按新依赖关系的顺序进行并等待就绪。要启动的进程所依赖的进程如果没有在运行，会被一并拉起（与 `ctl start` 相同）。
+- 依赖某个变更进程的其他进程**不会**被连带重启，与 `ctl restart` 一致；需要时手动重启它们。
+- 没有变化的进程即使当前是停止或失败状态，重载也不会去启动它。
+- 配置有变化但保持停止的进程，如果上一实例还留有子进程在运行（见「主进程自行退出后留下的子进程」），重载不会动它们；之后启动或停止该进程时再按常规处理。
+- 重载不做控制器启动时那样的遗留进程清理（按关键字、端口查找）；新增的进程如果已有一个不受管的实例在运行，新实例可能因端口冲突而启动失败。
+
+新配置先整体校验（语法、未知字段、依赖是否存在、循环依赖等）。**校验不通过时不做任何变更**，命令以退出码 `1` 结束并给出原因。校验通过后新配置一定生效，逐个进程的处理结果会列出来；有进程处理失败（例如新实例未就绪）时退出码同样为 `1`，控制器继续按重启策略处理它们。旧实例无法确认已退出的进程不会启动新实例，以免两个实例同时运行，需要人工处理后再 `ctl start`。
+
+`reload` 最长等待约 5 分钟。产品登记为系统服务时同样可用：它只通过本机 RPC 通知运行中的控制器，不经过服务管理器。
 
 在管理员/root 权限下运行 `install`：Windows 注册 Automatic Windows Service，Linux 安装并 enable `procctl-<目录名>.service`。一台机器部署多个产品时，每个产品应使用独立目录、配置、数据目录和服务名（注意服务名由根目录最后一级目录名生成，安装前会检查重名冲突，不同父路径下的同名目录也会映射为同一服务名）。
+
+产品目录登记为服务后，后台控制器应由服务管理器启动。`procctl start`、`procctl restart`（以及 `scripts/` 下的 start、restart 脚本）不会再自行拉起独立的守护进程，而是报错并提示改用 `net start`/`net stop`（Windows）或 `systemctl start`/`systemctl restart`（Linux）。否则服务会显示已停止，实际却有一个不受服务管理器管理、以当前用户身份运行的控制器占着实例锁，开机自启和服务启停都会失效。`restart` 的判断发生在停止之前，不会把产品留在停止状态；`procctl stop` 和 `procctl status` 不受影响。需要恢复手动管理时先执行 `procctl uninstall`。
+
+是否已登记按“当前目录对应的服务名存在，且该服务登记的产品目录就是当前目录”判断（Windows 读取服务命令行中的 `--workdir`，Linux 读取 unit 的 `WorkingDirectory`），只需查询权限，不要求管理员/root。
+
+Windows 服务安装时会配置故障恢复策略：控制器进程异常退出（崩溃、被强制结束）后，服务管理器依次在 5 秒、30 秒后重启服务，此后每分钟重试一次；服务连续正常运行 1 小时后失败计数清零。重新拉起的控制器会先清理上次留下的受管进程再重新启动它们。通过 `net stop` 或 `procctl stop` 正常停止的服务不会被重新拉起。作用与 Linux unit 中的 `Restart=on-failure` 相同。早期版本安装的服务没有恢复策略，升级后需执行 `uninstall` 再 `install`。
+
+Linux 的 unit 使用 `KillMode=mixed`：`systemctl stop` 只向 procctl 发送 `SIGTERM`，由它按依赖逆序关闭受管进程并执行 `shutdown.command`；`TimeoutStopSec` 为 180 秒，大于控制器自身 2 分钟的关闭预算。早期版本安装的 unit 不含这两项，升级后需执行 `uninstall` 再 `install` 重新生成。
 
 `stop --force` 只会在确认目标 PID 的可执行文件与当前 `procctl` 相同后强制终止 Controller，随后持有实例锁执行遗留进程清理。
 
 ## 日志与环境变量
 
-日志同时写入 stderr 和 `logs/procctl.log`（目录由 `LOGGING_DIR` 指定），单文件 32 MiB，最多保留 20 个归档。后台守护（`start` 拉起）分离会话并丢弃 stdout/stderr，应通过日志文件或 systemd journal 排查；手动前台运行 `--daemon` 时 stderr 仍输出到终端，便于调试。
+控制器自身的日志同时写入 stderr 和 `logs/procctl.log`（目录由 `LOGGING_DIR` 指定），单文件 32 MiB，最多保留 20 个归档（受管进程的输出文件见「配置」一节的 `output`）。日志文件的滚动只由控制器进程负责；`start`、`stop`、`status`、`reload`、`ctl` 等命令行操作往同一个文件里追加自己的几行日志，但既不滚动也不长期占用文件。后台守护（`start` 拉起）分离会话并丢弃 stdout/stderr，应通过日志文件或 systemd journal 排查；手动前台运行 `--daemon` 时 stderr 仍输出到终端，便于调试。
 
 以下均为进程环境变量，在启动 `procctl` 前设置，启动时读取一次；`start` 拉起的守护进程会继承当前环境：
 
@@ -268,6 +404,6 @@ config/             YAML DTO、严格解析与运行时 ProcessSpec
 process/            Controller、ProcessSupervisor、Runner、Prober、清理和 PID 注册表
 internal/localrpc/  Unix socket / Windows named pipe RPC
 internal/app/       运行期、状态快照、RPC handler 和日志
-internal/control/   start/stop/status/restart 外部命令
+internal/control/   start/stop/status/restart/reload/ctl 外部命令
 cli/                前台交互 Shell
 ```

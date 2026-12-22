@@ -49,3 +49,9 @@ func quoteVisibleConsoleArg(arg string) string {
 	}
 	return quoteCmdArg(arg)
 }
+
+// hideHelperWindow 让控制器自己拉起的辅助命令（taskkill、shutdown.command）不创建控制台窗口。
+// 后台守护进程没有控制台，直接启动控制台程序时系统会为它新建一个，表现为桌面上闪过黑窗。
+func hideHelperWindow(cmd *exec.Cmd) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: createNoWindow}
+}

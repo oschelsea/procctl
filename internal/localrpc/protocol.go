@@ -25,6 +25,9 @@ type Response struct {
 type Result struct {
 	Name  string `json:"name"`
 	Error string `json:"error,omitempty"`
+	// Action 与 Started 仅 reload 使用：对该进程的处理方式（process.ReloadAction），以及是否被本次重载启动。
+	Action  string `json:"action,omitempty"`
+	Started bool   `json:"started,omitempty"`
 }
 
 type StatusPayload struct {

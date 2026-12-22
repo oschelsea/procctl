@@ -214,3 +214,17 @@ func TestRPCStopAllInheritsRequestCancellation(t *testing.T) {
 		}
 	}
 }
+
+// 各方法的处理预算必须落在传输层硬上限之内，否则会在传输层被提前截断
+// （stop-all 曾声明 5 分钟预算，实际被 2 分钟的请求超时截断）。
+func TestRPCMethodBudgetsFitTransportLimit(t *testing.T) {
+	for name, budget := range map[string]time.Duration{
+		"进程操作":     RPCProcessOpTimeout,
+		"stop-all": RPCStopAllTimeout,
+		"reload":   RPCReloadTimeout,
+	} {
+		if budget >= localrpc.MaxRequestDuration {
+			t.Fatalf("%s 预算 %s 不小于传输层上限 %s", name, budget, localrpc.MaxRequestDuration)
+		}
+	}
+}

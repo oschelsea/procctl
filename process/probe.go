@@ -3,6 +3,7 @@ package process
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -14,6 +15,19 @@ import (
 )
 
 const maxHealthResponseLineBytes = 8192
+
+// maxEchoedStatusLineRunes 错误信息中回显对端状态行的长度上限。
+// 探测错误会进入 lastError、状态快照和日志，不能把对端发来的几 KB 内容原样带进去。
+const maxEchoedStatusLineRunes = 120
+
+// abbreviate 把 text 截断到最多 limit 个字符，被截断时以省略号结尾。
+func abbreviate(text string, limit int) string {
+	runes := []rune(text)
+	if len(runes) <= limit {
+		return text
+	}
+	return string(runes[:limit]) + "..."
+}
 
 type HealthProber interface {
 	Probe(ctx context.Context, spec config.HealthSpec) error
@@ -66,9 +80,15 @@ func (p *NetworkHealthProber) Probe(ctx context.Context, spec config.HealthSpec)
 	if len(statusLine) >= maxHealthResponseLineBytes && !strings.HasSuffix(statusLine, "\n") {
 		return fmt.Errorf("HTTP 健康检查响应状态行过长")
 	}
+	// 状态行还没读完连接就出错（超时、被对端重置）：报告真实的 I/O 错误，不能拿半截内容去解析，
+	// 否则只发出 "HTTP/1.0 200" 就卡住的服务会被判为健康。
+	// 对端正常关闭（EOF）而状态行末尾没有换行的情况仍按完整状态行处理。
+	if err != nil && !errors.Is(err, io.EOF) {
+		return fmt.Errorf("读取 HTTP 健康检查响应失败: %w", err)
+	}
 	parts := strings.Fields(statusLine)
 	if len(parts) < 2 {
-		return fmt.Errorf("无效 HTTP 状态行: %q", strings.TrimSpace(statusLine))
+		return fmt.Errorf("无效 HTTP 状态行: %q", abbreviate(strings.TrimSpace(statusLine), maxEchoedStatusLineRunes))
 	}
 	code, err := strconv.Atoi(parts[1])
 	if err != nil {

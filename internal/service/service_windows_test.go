@@ -1,0 +1,79 @@
+//go:build windows
+
+package service
+
+import (
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"golang.org/x/sys/windows/svc/mgr"
+)
+
+// serviceCommandLine 按 mgr.CreateService 的方式拼出服务登记的命令行。
+func serviceCommandLine(exe string, args ...string) string {
+	line := syscall.EscapeArg(exe)
+	for _, arg := range args {
+		line += " " + syscall.EscapeArg(arg)
+	}
+	return line
+}
+
+func TestWorkdirFromServiceCommandLine(t *testing.T) {
+	for _, dir := range []string{`D:\products\app`, `D:\my products\app one`} {
+		line := serviceCommandLine(dir+`\procctl.exe`, "--service", "--workdir", dir, "--config", dir+`\processes.yml`)
+		got, ok := workdirFromServiceCommandLine(line)
+		if !ok || got != dir {
+			t.Fatalf("workdirFromServiceCommandLine(%q) = %q, %v; want %q", line, got, ok, dir)
+		}
+	}
+	if got, ok := workdirFromServiceCommandLine(`"C:\x\procctl.exe" --service --workdir=D:\app`); !ok || got != `D:\app` {
+		t.Fatalf("--workdir=value form = %q, %v", got, ok)
+	}
+	if _, ok := workdirFromServiceCommandLine(`C:\Windows\System32\svchost.exe -k netsvcs -p`); ok {
+		t.Fatal("a service that is not a procctl product service has no product directory")
+	}
+}
+
+// 查询只申请只读权限：对系统自带服务应能读到命令行，对不存在的服务返回 false。
+func TestQueryServiceCommandLine(t *testing.T) {
+	if _, ok := queryServiceCommandLine("procctl-no-such-service-for-test"); ok {
+		t.Fatal("a non-existent service must not be reported as registered")
+	}
+	line, ok := queryServiceCommandLine("EventLog")
+	if !ok {
+		t.Skip("当前环境无权查询系统服务配置")
+	}
+	if !strings.Contains(strings.ToLower(line), "svchost") {
+		t.Fatalf("EventLog command line = %q, want svchost", line)
+	}
+}
+
+func TestLookupRegistrationForUnregisteredDirectory(t *testing.T) {
+	if registration, ok := LookupRegistration(t.TempDir()); ok {
+		t.Fatalf("temporary directory should not be registered as a service: %+v", registration)
+	}
+}
+
+// 恢复动作必须全部是“重启服务”：列表用尽后服务管理器会重复最后一项，
+// 其中任何一项是 NoAction 都会让控制器在若干次失败后不再被拉起。
+func TestServiceRecoveryActionsAlwaysRestart(t *testing.T) {
+	actions := serviceRecoveryActions()
+	if len(actions) == 0 {
+		t.Fatal("no recovery actions configured")
+	}
+	var previous time.Duration
+	for i, action := range actions {
+		if action.Type != mgr.ServiceRestart {
+			t.Fatalf("action %d is not a service restart: %+v", i, action)
+		}
+		if action.Delay <= 0 || action.Delay < previous {
+			t.Fatalf("action %d delay %s should be positive and not shorter than the previous one (%s)", i, action.Delay, previous)
+		}
+		previous = action.Delay
+	}
+	if serviceFailureResetPeriod < actions[len(actions)-1].Delay {
+		t.Fatalf("failure count would reset (%s) before the last retry delay (%s) elapses", serviceFailureResetPeriod, previous)
+	}
+}

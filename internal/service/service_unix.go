@@ -17,6 +17,35 @@ func RunService(configFile, workdir string) int {
 	return 1
 }
 
+// systemdUnitDir install 写入 unit 文件的目录。
+const systemdUnitDir = "/etc/systemd/system"
+
+// LookupRegistration 查询 workdir（为空时取当前目录）是否已通过 install 登记为 systemd 服务。
+// 只读取 unit 文件，不需要 root 权限；无法确认时返回 false。
+func LookupRegistration(workdir string) (Registration, bool) {
+	if runtime.GOOS != "linux" {
+		return Registration{}, false
+	}
+	absDir, err := resolveProductDir(workdir)
+	if err != nil {
+		return Registration{}, false
+	}
+	serviceName := productServiceName(absDir)
+	unit, err := os.ReadFile(filepath.Join(systemdUnitDir, serviceName+".service"))
+	if err != nil {
+		return Registration{}, false
+	}
+	unitDir, ok := systemdUnitWorkingDirectory(string(unit))
+	if !ok || !sameProductDir(unitDir, absDir) {
+		return Registration{}, false
+	}
+	return Registration{
+		Name:        serviceName,
+		StartHint:   "systemctl start " + serviceName,
+		RestartHint: "systemctl restart " + serviceName,
+	}, true
+}
+
 // RunInstallOperation 安装 Linux systemd 开机自启服务（需要 root 权限）。
 func RunInstallOperation(configFile, workdir string) int {
 	if runtime.GOOS != "linux" {
@@ -64,28 +93,12 @@ func RunInstallOperation(configFile, workdir string) int {
 	}
 
 	serviceName := productServiceName(absDir)
-	unitPath := filepath.Join("/etc/systemd/system", serviceName+".service")
+	unitPath := filepath.Join(systemdUnitDir, serviceName+".service")
 	if _, err := os.Lstat(unitPath); err == nil {
 		fmt.Printf("服务已存在: %s\n", serviceName)
 		return 1
 	}
-	unit := fmt.Sprintf(`[Unit]
-Description=procctl product controller: %s
-After=network.target
-
-[Service]
-Type=simple
-WorkingDirectory=%s
-ExecStart=%s %s --daemon
-Restart=on-failure
-RestartSec=5
-# 日志：控制器日志写入 logs/procctl.log；标准输出/错误由 systemd 收集到 journald
-StandardOutput=journal
-StandardError=journal
-
-[Install]
-WantedBy=multi-user.target
-`, escapeSystemdSpecifier(absDir), escapeSystemdSpecifier(absDir), quoteSystemdExecArg(exe), quoteSystemdExecArg(absConfig))
+	unit := buildSystemdUnit(absDir, exe, absConfig)
 
 	if err := os.WriteFile(unitPath, []byte(unit), 0644); err != nil {
 		fmt.Fprintln(os.Stderr, "错误：写入 systemd unit 失败（需要 root 权限）:", err)
@@ -133,7 +146,7 @@ func RunUninstallOperation(workdir string) int {
 	}
 
 	serviceName := productServiceName(absDir)
-	unitPath := filepath.Join("/etc/systemd/system", serviceName+".service")
+	unitPath := filepath.Join(systemdUnitDir, serviceName+".service")
 
 	if out, err := exec.Command("systemctl", "disable", "--now", serviceName).CombinedOutput(); err != nil {
 		fmt.Fprintf(os.Stderr, "警告：systemctl disable --now 未完全成功: %v\n%s\n", err, out)
@@ -146,17 +159,4 @@ func RunUninstallOperation(workdir string) int {
 
 	fmt.Printf("已卸载开机自启服务: %s\n", serviceName)
 	return 0
-}
-
-// escapeSystemdSpecifier 将 systemd unit 值中的 "%" 转义为 "%%"，避免触发 specifier 展开。
-func escapeSystemdSpecifier(value string) string {
-	return strings.ReplaceAll(value, "%", "%%")
-}
-
-// quoteSystemdExecArg 为 systemd ExecStart 参数转义反斜杠、双引号和百分号。
-func quoteSystemdExecArg(arg string) string {
-	escaped := strings.ReplaceAll(arg, `\`, `\\`)
-	escaped = strings.ReplaceAll(escaped, `"`, `\"`)
-	escaped = escapeSystemdSpecifier(escaped)
-	return `"` + escaped + `"`
 }

@@ -19,7 +19,9 @@ const version = "2.0.0"
 type options struct {
 	configFile     string
 	configExplicit bool   // 用户是否显式指定了配置文件
-	operation      string // "" / start / stop / status / restart / install / uninstall
+	operation      string // "" / start / stop / status / restart / reload / install / uninstall / ctl
+	ctlAction      string // ctl 的子命令：status / start / stop / restart / stop-all
+	ctlName        string // ctl 操作的进程名
 	daemonMode     bool
 	serviceMode    bool
 	force          bool
@@ -29,7 +31,8 @@ type options struct {
 }
 
 // parseArgs 解析命令行参数。
-// 兼容两种风格：procctl [config.yml] [--daemon]、procctl start|stop|status|restart|install|uninstall [config.yml]。
+// 兼容两种风格：procctl [config.yml] [--daemon]、procctl start|stop|status|restart|reload|install|uninstall [config.yml]。
+// 另有 procctl ctl <子命令> [进程名]：其后的参数全部属于 ctl，进程名可以与上述操作同名。
 func parseArgs(args []string) (*options, error) {
 	opts := &options{configFile: "processes.yml"}
 	for i := 0; i < len(args); i++ {
@@ -61,7 +64,16 @@ func parseArgs(args []string) (*options, error) {
 			}
 			opts.configFile = args[i]
 			opts.configExplicit = true
-		case "start", "stop", "status", "restart", "install", "uninstall":
+		case "ctl":
+			if opts.operation != "" {
+				return nil, fmt.Errorf("不能同时指定多个操作: %s 与 %s", opts.operation, arg)
+			}
+			opts.operation = arg
+			if err := parseCtlArgs(opts, args[i+1:]); err != nil {
+				return nil, err
+			}
+			return opts, nil
+		case "start", "stop", "status", "restart", "reload", "install", "uninstall":
 			if opts.operation != "" {
 				return nil, fmt.Errorf("不能同时指定多个操作: %s 与 %s", opts.operation, arg)
 			}
@@ -97,6 +109,35 @@ func parseArgs(args []string) (*options, error) {
 		}
 	}
 	return opts, nil
+}
+
+// parseCtlArgs 解析 procctl ctl 之后的参数：<子命令> [进程名]。
+func parseCtlArgs(opts *options, args []string) error {
+	var positional []string
+	for _, arg := range args {
+		switch {
+		case arg == "--help" || arg == "-h":
+			opts.help = true
+		case strings.HasPrefix(arg, "-"):
+			return fmt.Errorf("ctl 不支持的参数: %s", arg)
+		default:
+			positional = append(positional, arg)
+		}
+	}
+	if opts.help {
+		return nil
+	}
+	if len(positional) == 0 {
+		return fmt.Errorf("ctl 需要一个子命令: %s", strings.Join(control.ProcessActionNames(), " / "))
+	}
+	if len(positional) > 2 {
+		return fmt.Errorf("ctl 的多余参数: %s", strings.Join(positional[2:], " "))
+	}
+	opts.ctlAction = positional[0]
+	if len(positional) == 2 {
+		opts.ctlName = positional[1]
+	}
+	return control.ValidateProcessAction(opts.ctlAction, opts.ctlName)
 }
 
 // resolveDefaultConfigFile 决定未显式指定配置文件时的默认文件：
@@ -153,7 +194,12 @@ func main() {
 		opts.configFile = resolveDefaultConfigFile()
 	}
 
-	app.SetupLogging()
+	// 运维操作与后台控制器写同一个日志文件，滚动只由控制器负责。
+	if opts.operation != "" {
+		app.SetupClientLogging()
+	} else {
+		app.SetupLogging()
+	}
 
 	dir := app.DataDir()
 	if err := os.MkdirAll(dir, 0755); err != nil {
@@ -161,16 +207,20 @@ func main() {
 		os.Exit(1)
 	}
 
-	// 运维操作（start/stop/status/restart）不需要持有实例锁，各自处理并发判断
+	// 运维操作（start/stop/status/restart/reload/ctl）不需要持有实例锁，各自处理并发判断
 	switch opts.operation {
 	case "start":
 		os.Exit(control.RunStartOperation(opts.configFile, dir))
 	case "stop":
-		os.Exit(control.RunStopOperation(opts.configFile, dir, opts.force))
+		os.Exit(control.RunStopOperation(opts.configFile, opts.configExplicit, dir, opts.force))
 	case "status":
 		os.Exit(control.RunStatusOperation(dir))
 	case "restart":
-		os.Exit(control.RunRestartOperation(opts.configFile, dir, opts.force))
+		os.Exit(control.RunRestartOperation(opts.configFile, opts.configExplicit, dir, opts.force))
+	case "reload":
+		os.Exit(control.RunReloadOperation(opts.configFile, opts.configExplicit, dir))
+	case "ctl":
+		os.Exit(control.RunProcessOperation(dir, opts.ctlAction, opts.ctlName))
 	case "install":
 		os.Exit(service.RunInstallOperation(opts.configFile, opts.workdir))
 	case "uninstall":
@@ -190,7 +240,13 @@ func printUsage() {
 	fmt.Println("  procctl start [config.yml]          后台启动控制器并等待就绪（推荐）")
 	fmt.Println("  procctl stop [config.yml] [--force] 优雅停止控制器及所有受管进程")
 	fmt.Println("  procctl restart [config.yml]        重启控制器")
+	fmt.Println("  procctl reload                      重新读取配置，只处理新增/删除/有变化的进程，其余保持运行")
 	fmt.Println("  procctl status                      查看控制器与进程状态")
+	fmt.Println("  procctl ctl status [进程名]         查看受管进程状态（控制器须在运行）")
+	fmt.Println("  procctl ctl start <进程名>          启动单个受管进程（控制器保持运行，下同）")
+	fmt.Println("  procctl ctl stop <进程名>           停止单个受管进程")
+	fmt.Println("  procctl ctl restart <进程名>        重启单个受管进程")
+	fmt.Println("  procctl ctl stop-all                停止全部受管进程")
 	fmt.Println("  procctl install [config.yml]        安装开机自启服务（Windows 服务 / Linux systemd）")
 	fmt.Println("  procctl uninstall                   卸载开机自启服务")
 	fmt.Println("  procctl --help | --version          帮助 / 版本号")

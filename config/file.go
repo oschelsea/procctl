@@ -28,6 +28,7 @@ const (
 	defaultHealthTimeout       = 5 * time.Second
 	defaultFailureThreshold    = 6
 	defaultShutdownTimeout     = 5 * time.Second
+	defaultOutputMaxBackups    = 5
 )
 
 type yamlDuration struct{ time.Duration }
@@ -48,6 +49,45 @@ func (d *yamlDuration) UnmarshalYAML(node *yaml.Node) error {
 		return fmt.Errorf("无效 duration %q: %w", node.Value, err)
 	}
 	d.Duration = value
+	return nil
+}
+
+// yamlByteSize 字节数：可写整数（字节），也可带单位 B、KB、MB、GB（按 1024 进位，不区分大小写，
+// KiB/MiB/GiB 与 K/M/G 等价），数值部分允许小数，例如 512KB、50MB、1.5GB。
+type yamlByteSize struct{ Bytes int64 }
+
+func (b *yamlByteSize) UnmarshalYAML(node *yaml.Node) error {
+	if node.Kind != yaml.ScalarNode {
+		return fmt.Errorf("大小必须是整数或带单位的字符串")
+	}
+	text := strings.TrimSpace(node.Value)
+	split := len(text)
+	for split > 0 && !strings.ContainsRune("0123456789.", rune(text[split-1])) {
+		split--
+	}
+	number, unit := strings.TrimSpace(text[:split]), strings.ToUpper(strings.TrimSpace(text[split:]))
+	var multiplier float64
+	switch unit {
+	case "", "B":
+		multiplier = 1
+	case "K", "KB", "KIB":
+		multiplier = 1 << 10
+	case "M", "MB", "MIB":
+		multiplier = 1 << 20
+	case "G", "GB", "GIB":
+		multiplier = 1 << 30
+	default:
+		return fmt.Errorf("无效的大小 %q：单位只支持 B、KB、MB、GB", node.Value)
+	}
+	value, err := strconv.ParseFloat(number, 64)
+	if err != nil || math.IsNaN(value) || math.IsInf(value, 0) {
+		return fmt.Errorf("无效的大小 %q", node.Value)
+	}
+	bytes := value * multiplier
+	if bytes < 0 || bytes >= math.MaxInt64 {
+		return fmt.Errorf("大小超出范围: %q", node.Value)
+	}
+	b.Bytes = int64(bytes)
 	return nil
 }
 
@@ -95,6 +135,7 @@ type healthFile struct {
 	Address          string        `yaml:"address"`
 	Path             string        `yaml:"path"`
 	InitialDelay     *yamlDuration `yaml:"initialDelay"`
+	StartPeriod      *yamlDuration `yaml:"startPeriod"`
 	Interval         *yamlDuration `yaml:"interval"`
 	Timeout          *yamlDuration `yaml:"timeout"`
 	FailureThreshold *int          `yaml:"failureThreshold"`
@@ -107,10 +148,12 @@ type shutdownFile struct {
 }
 
 type outputFile struct {
-	Redirect              bool   `yaml:"redirect"`
-	StdoutFile            string `yaml:"stdoutFile"`
-	StderrFile            string `yaml:"stderrFile"`
-	RedirectErrorToStdout bool   `yaml:"redirectErrorToStdout"`
+	Redirect              bool          `yaml:"redirect"`
+	StdoutFile            string        `yaml:"stdoutFile"`
+	StderrFile            string        `yaml:"stderrFile"`
+	RedirectErrorToStdout bool          `yaml:"redirectErrorToStdout"`
+	MaxSize               *yamlByteSize `yaml:"maxSize"`
+	MaxBackups            *int          `yaml:"maxBackups"`
 }
 
 type cleanupFile struct {
@@ -231,6 +274,9 @@ func (l *ConfigLoader) buildSpec(item processFile, baseDir string) (ProcessSpec,
 		if item.Health.InitialDelay != nil {
 			health.InitialDelay = item.Health.InitialDelay.Duration
 		}
+		if item.Health.StartPeriod != nil {
+			health.StartPeriod = item.Health.StartPeriod.Duration
+		}
 		if item.Health.Interval != nil {
 			health.Interval = item.Health.Interval.Duration
 		}
@@ -240,6 +286,15 @@ func (l *ConfigLoader) buildSpec(item processFile, baseDir string) (ProcessSpec,
 		if item.Health.FailureThreshold != nil {
 			health.FailureThreshold = *item.Health.FailureThreshold
 		}
+	}
+
+	var outputMaxSize int64
+	if item.Output.MaxSize != nil {
+		outputMaxSize = item.Output.MaxSize.Bytes
+	}
+	outputMaxBackups := defaultOutputMaxBackups
+	if item.Output.MaxBackups != nil {
+		outputMaxBackups = *item.Output.MaxBackups
 	}
 
 	shutdownTimeout := defaultShutdownTimeout
@@ -288,6 +343,8 @@ func (l *ConfigLoader) buildSpec(item processFile, baseDir string) (ProcessSpec,
 			StdoutFile:            resolveOptionalPath(l.resolveLatestIn(item.Output.StdoutFile, workDir), workDir),
 			StderrFile:            resolveOptionalPath(l.resolveLatestIn(item.Output.StderrFile, workDir), workDir),
 			RedirectErrorToStdout: item.Output.RedirectErrorToStdout,
+			MaxSize:               outputMaxSize,
+			MaxBackups:            outputMaxBackups,
 		},
 		Cleanup: CleanupSpec{
 			CommandLineKeywords: append([]string(nil), item.Cleanup.CommandLineKeywords...),

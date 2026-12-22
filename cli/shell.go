@@ -13,11 +13,20 @@ import (
 	"procctl/process"
 )
 
+// reloadTimeout 交互模式下 reload 命令的处理预算，与后台模式的 RPC 预算一致。
+const reloadTimeout = 5 * time.Minute
+
 type Shell struct {
 	controller *process.Controller
+	reload     func(context.Context) ([]process.ReloadResult, error)
 }
 
 func NewShell(controller *process.Controller) *Shell { return &Shell{controller: controller} }
+
+// SetReloader 设置 reload 命令的执行入口：重新读取配置文件并应用变化。
+func (s *Shell) SetReloader(reload func(context.Context) ([]process.ReloadResult, error)) {
+	s.reload = reload
+}
 
 func (s *Shell) Run() {
 	slog.Info("进程控制器已启动，输入 'help' 查看可用命令")
@@ -54,9 +63,16 @@ func (s *Shell) processCommand(line string) {
 	case "restart":
 		s.printResult("重启", name, s.controller.RestartProcess(ctx, name))
 	case "stop-all":
-		for _, result := range s.controller.StopAll(ctx) {
+		// StopAll 只返回停止失败的进程；全部成功时也要给出明确反馈。
+		results := s.controller.StopAll(ctx)
+		for _, result := range results {
 			s.printResult("停止", result.Name, result.Err)
 		}
+		if len(results) == 0 {
+			fmt.Println("已停止全部受管进程")
+		}
+	case "reload":
+		s.reloadConfig()
 	default:
 		fmt.Println("未知命令: " + command + "，输入 'help' 查看可用命令")
 	}
@@ -69,7 +85,23 @@ func (s *Shell) showHelp() {
 	fmt.Println("  stop <name>")
 	fmt.Println("  restart <name>")
 	fmt.Println("  stop-all")
+	fmt.Println("  reload                 重新读取配置文件，只处理有变化的进程")
 	fmt.Println("  exit / quit")
+}
+
+func (s *Shell) reloadConfig() {
+	if s.reload == nil {
+		fmt.Println("当前运行方式不支持 reload")
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), reloadTimeout)
+	defer cancel()
+	results, err := s.reload(ctx)
+	if err != nil {
+		fmt.Printf("重载配置失败，未做任何变更: %v\n", err)
+		return
+	}
+	PrintReloadResults(os.Stdout, results)
 }
 
 func (s *Shell) showStatus(name string) {

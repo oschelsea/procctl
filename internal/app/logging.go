@@ -18,6 +18,9 @@ type sizeRollingWriter struct {
 	baseName string
 	maxSize  int64
 	maxFiles int
+	// shared 表示日志文件归另一个进程（后台控制器）所有，本进程只是往里追加几行：
+	// 每次写入单独打开、追加、关闭，既不滚动也不长期持有句柄。见 newSharedLogWriter。
+	shared bool
 
 	mu              sync.Mutex
 	file            *os.File
@@ -32,6 +35,15 @@ func newSizeRollingWriter(dir, baseName string, maxSize int64, maxFiles int) *si
 	return &sizeRollingWriter{dir: dir, baseName: baseName, maxSize: maxSize, maxFiles: maxFiles}
 }
 
+// newSharedLogWriter 创建命令行操作（start/stop/status 等）使用的日志写入器。
+//
+// 这些命令与后台控制器写的是同一个日志文件。若它们也各自按大小滚动，两个进程会互相打乱归档：
+// Unix 上控制器会继续写进已被对方改名的归档文件，Windows 上则因文件被对方占用而滚动失败。
+// 滚动只能由长期运行的控制器负责；命令行进程不持有句柄，控制器滚动后它的下一行自然落在新文件里。
+func newSharedLogWriter(dir, baseName string) *sizeRollingWriter {
+	return &sizeRollingWriter{dir: dir, baseName: baseName, shared: true}
+}
+
 // Write 实现 io.Writer。写入失败时降级为丢弃日志，并仅在首次失败时向 stderr 提示，
 // 避免日志文件异常导致整个控制器无法运行。
 func (w *sizeRollingWriter) Write(p []byte) (int, error) {
@@ -39,6 +51,12 @@ func (w *sizeRollingWriter) Write(p []byte) (int, error) {
 	defer w.mu.Unlock()
 
 	if w.closed {
+		return len(p), nil
+	}
+	if w.shared {
+		if err := w.appendOnce(p); err != nil {
+			w.warnOnce("无法写入日志文件", err)
+		}
 		return len(p), nil
 	}
 	if w.file == nil {
@@ -64,6 +82,22 @@ func (w *sizeRollingWriter) Write(p []byte) (int, error) {
 	n, err := w.file.Write(p)
 	w.size += int64(n)
 	return n, err
+}
+
+// appendOnce 打开当前日志文件追加一次后立即关闭。
+func (w *sizeRollingWriter) appendOnce(p []byte) error {
+	if err := os.MkdirAll(w.dir, 0755); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(filepath.Join(w.dir, w.baseName+".log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+	if err != nil {
+		return err
+	}
+	_, writeErr := f.Write(p)
+	if closeErr := f.Close(); writeErr == nil {
+		writeErr = closeErr
+	}
+	return writeErr
 }
 
 func (w *sizeRollingWriter) open() error {
@@ -139,15 +173,42 @@ func (w *sizeRollingWriter) Close() error {
 	return nil
 }
 
+// logBaseName 日志文件名（不含扩展名）。
+const logBaseName = "procctl"
+
 var (
 	logWriterMu sync.Mutex
 	logWriter   *sizeRollingWriter
 )
 
-// SetupLogging 配置日志输出：同时输出到控制台（stderr）和文件（默认 logs/procctl.log）。
+// SetupLogging 配置控制器进程的日志输出：同时输出到控制台（stderr）和文件（默认 logs/procctl.log），
+// 日志文件由本进程按大小滚动。
 // 控制台日志走 stderr，避免与交互式命令行的 stdout 输出互相干扰。
 // 可重复调用：每次重建写入器（重新读取环境变量），并关闭上一轮的日志文件避免句柄泄漏。
 func SetupLogging() {
+	setupLogging(false)
+}
+
+// SetupClientLogging 配置命令行操作（start/stop/status/restart/install/uninstall）的日志输出。
+// 输出位置与 SetupLogging 相同，但日志文件只追加、不滚动，见 newSharedLogWriter。
+func SetupClientLogging() {
+	setupLogging(true)
+}
+
+// logDirectory 日志目录：由环境变量 LOGGING_DIR 指定，默认为 logs。
+func logDirectory() string {
+	if dir := os.Getenv("LOGGING_DIR"); dir != "" {
+		return dir
+	}
+	return "logs"
+}
+
+// LogFilePath 当前日志文件的路径，用于在错误提示中告诉用户去哪里看日志。
+func LogFilePath() string {
+	return filepath.Join(logDirectory(), logBaseName+".log")
+}
+
+func setupLogging(shared bool) {
 	level := slog.LevelInfo
 	switch strings.ToLower(os.Getenv("LOG_LEVEL")) {
 	case "debug":
@@ -162,17 +223,17 @@ func SetupLogging() {
 	consoleWriter := newANSIColorWriter(os.Stderr, enableConsoleColor(os.Stderr))
 	consoleHandler := slog.NewTextHandler(consoleWriter, opts)
 
-	// 日志目录由环境变量 LOGGING_DIR 指定，默认为 logs。
-	logDir := os.Getenv("LOGGING_DIR")
-	if logDir == "" {
-		logDir = "logs"
-	}
+	logDir := logDirectory()
 
 	logWriterMu.Lock()
 	if logWriter != nil {
 		_ = logWriter.Close()
 	}
-	logWriter = newSizeRollingWriter(logDir, "procctl", 32*1024*1024, 20)
+	if shared {
+		logWriter = newSharedLogWriter(logDir, logBaseName)
+	} else {
+		logWriter = newSizeRollingWriter(logDir, logBaseName, 32*1024*1024, 20)
+	}
 	fileHandler := slog.NewTextHandler(logWriter, opts)
 	logWriterMu.Unlock()
 

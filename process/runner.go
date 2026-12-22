@@ -2,6 +2,7 @@ package process
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -114,26 +115,41 @@ func (r *OSProcessRunner) Terminate(ctx context.Context, spec config.ProcessSpec
 	if handleExited(handle) {
 		return nil
 	}
+	// shutdown.timeout 是留给实例优雅退出的总时长：配置了 shutdown.command 时由命令执行及其后的
+	// 等待共用；未配置时在发出终止信号后等待同样的时长，到期仍未退出才强制终止。
+	signalGrace := spec.Shutdown.Timeout
 	if spec.Shutdown.Command != "" {
 		gracefulDeadline := time.Now().Add(spec.Shutdown.Timeout)
 		shutdownCtx, cancel := context.WithTimeout(ctx, spec.Shutdown.Timeout)
-		cmd := exec.CommandContext(shutdownCtx, spec.Shutdown.Command, spec.Shutdown.Args...)
-		cmd.Dir = spec.Exec.WorkingDir
-		cmd.Env = mergeEnvironment(spec.Exec.Environment)
-		// 显式置 nil 由 os/exec 直接绑定 NUL/devnull，避免创建管道导致孙进程继承后阻塞 Wait
-		cmd.Stdout = nil
-		cmd.Stderr = nil
-		_ = cmd.Run()
+		requested := runShutdownCommand(shutdownCtx, spec)
 		cancel()
-		if waitHandleExit(ctx, handle, time.Until(gracefulDeadline)) {
-			return nil
-		}
-		if err := ctx.Err(); err != nil {
-			return err
+		if requested {
+			if waitHandleExit(ctx, handle, time.Until(gracefulDeadline)) {
+				return nil
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			// 命令阶段已用完优雅时长：发出终止信号后只保留固定的短宽限。
+			signalGrace = postCommandSignalGrace
+		} else {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			// 关闭请求没有发出，继续等实例自行退出只会白等：
+			// 与未配置 shutdown.command 一样，把优雅时长留给终止信号之后。
+			if signalGrace = time.Until(gracefulDeadline); signalGrace < postCommandSignalGrace {
+				signalGrace = postCommandSignalGrace
+			}
 		}
 	}
 
-	killProcessTreeByPid(handle.PID)
+	treeCtx, stopTreeWait := treeWaitContext(ctx, handle, leftoverTreeGrace)
+	terminateProcessTree(treeCtx, handle.PID, signalGrace)
+	stopTreeWait()
+	if handleExited(handle) {
+		return nil
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -144,6 +160,37 @@ func (r *OSProcessRunner) Terminate(ctx context.Context, spec config.ProcessSpec
 		return err
 	}
 	return fmt.Errorf("进程树在强制终止后仍存活: pid=%d", handle.PID)
+}
+
+// runShutdownCommand 执行 shutdown.command 并等待其结束，返回关闭请求是否可能已经送达。
+// 只有命令根本没能运行（不存在、无执行权限等）时才返回 false。
+func runShutdownCommand(ctx context.Context, spec config.ProcessSpec) bool {
+	cmd := exec.CommandContext(ctx, spec.Shutdown.Command, spec.Shutdown.Args...)
+	cmd.Dir = spec.Exec.WorkingDir
+	cmd.Env = mergeEnvironment(spec.Exec.Environment)
+	// 显式置 nil 由 os/exec 直接绑定 NUL/devnull，避免创建管道导致孙进程继承后阻塞 Wait
+	cmd.Stdout = nil
+	cmd.Stderr = nil
+	hideHelperWindow(cmd)
+	err := cmd.Run()
+	if err == nil {
+		return true
+	}
+	if ctx.Err() != nil {
+		slog.Warn("shutdown.command 未在限定时间内结束", "name", spec.Name, "command", spec.Shutdown.Command, "err", ctx.Err())
+		return true
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		// 命令运行了但以非零状态结束。有些关闭方式本来就如此（例如请求发出后服务端立即断开连接），
+		// 不能据此认定关闭请求没有送达，仍按正常流程等待实例退出。
+		slog.Warn("shutdown.command 以非零状态结束，仍按 shutdown.timeout 等待实例退出",
+			"name", spec.Name, "command", spec.Shutdown.Command, "exitCode", exitErr.ExitCode())
+		return true
+	}
+	slog.Warn("shutdown.command 无法执行，跳过等待，直接发送终止信号",
+		"name", spec.Name, "command", spec.Shutdown.Command, "err", err)
+	return false
 }
 
 func handleExited(handle *ProcessHandle) bool {
@@ -276,18 +323,26 @@ func configureSpecOutput(cmd *exec.Cmd, output config.OutputSpec, visibleConsole
 		return nil
 	}
 	var closers []io.Closer
+	// 未配置路径或文件无法打开时必须返回 nil 接口，由 os/exec 直接绑定空设备。
+	// 不能返回 io.Discard：os/exec 会为非 *os.File 的 writer 建立管道和拷贝协程，
+	// cmd.Wait 要等管道写端全部关闭才返回；只要实例留下一个继承了该句柄的子进程，
+	// 主进程退出就永远得不到确认，Supervisor 既不会记录退出也不会重启。
 	open := func(path string) io.Writer {
 		if path == "" {
-			return io.Discard
+			return nil
 		}
 		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
-			slog.Warn("创建输出目录失败", "path", path, "err", err)
-			return io.Discard
+			slog.Warn("创建输出目录失败，该路输出将被丢弃", "path", path, "err", err)
+			return nil
+		}
+		if err := rotateOutputFile(path, output.MaxSize, output.MaxBackups); err != nil {
+			// 归档失败不影响启动：继续追加到原文件，不丢输出。
+			slog.Warn("归档输出文件失败，继续追加到原文件", "path", path, "err", err)
 		}
 		file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
 		if err != nil {
-			slog.Warn("打开输出文件失败", "path", path, "err", err)
-			return io.Discard
+			slog.Warn("打开输出文件失败，该路输出将被丢弃", "path", path, "err", err)
+			return nil
 		}
 		closers = append(closers, file)
 		return file
@@ -299,6 +354,61 @@ func configureSpecOutput(cmd *exec.Cmd, output config.OutputSpec, visibleConsole
 		cmd.Stderr = open(output.StderrFile)
 	}
 	return closers
+}
+
+// outputArchiveName 返回输出文件第 index 个归档的路径：序号插在扩展名之前
+// （stdout.log → stdout.1.log），与控制器自身日志的归档命名一致。
+func outputArchiveName(path string, index int) string {
+	ext := filepath.Ext(path)
+	return fmt.Sprintf("%s.%d%s", strings.TrimSuffix(path, ext), index, ext)
+}
+
+// rotateOutputFile 在实例启动前归档已达到 maxSize 的输出文件：当前文件成为第 1 个归档，
+// 已有归档依次后移，超出 maxBackups 的删除。maxSize 为 0 表示不归档。
+//
+// 归档只发生在启动实例时。输出文件由受管进程直接持有（不经控制器转发，控制器崩溃或重启不影响
+// 受管进程的输出），运行期间控制器无法替它切换文件。
+func rotateOutputFile(path string, maxSize int64, maxBackups int) error {
+	if maxSize <= 0 {
+		return nil
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if info.IsDir() || info.Size() < maxSize {
+		return nil
+	}
+	if maxBackups < 1 {
+		maxBackups = 1
+	}
+	// 删除最旧的归档，以及此前 maxBackups 更大时留下的多余归档。
+	for index := maxBackups; ; index++ {
+		if err := os.Remove(outputArchiveName(path, index)); err != nil {
+			if os.IsNotExist(err) {
+				break
+			}
+			return err
+		}
+	}
+	for index := maxBackups - 1; index >= 1; index-- {
+		source := outputArchiveName(path, index)
+		if _, err := os.Stat(source); err != nil {
+			continue
+		}
+		if err := os.Rename(source, outputArchiveName(path, index+1)); err != nil {
+			return err
+		}
+	}
+	archive := outputArchiveName(path, 1)
+	if err := os.Rename(path, archive); err != nil {
+		return err
+	}
+	slog.Info("输出文件已归档", "path", path, "size", info.Size(), "archive", archive)
+	return nil
 }
 
 func closeClosers(closers []io.Closer) {

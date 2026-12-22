@@ -11,7 +11,17 @@ import (
 	"time"
 )
 
-const maxRPCRequestBytes = 1 << 20 // 限制单个 RPC 请求体最大 1 MiB
+const (
+	maxRPCRequestBytes = 1 << 20 // 限制单个 RPC 请求体最大 1 MiB
+
+	// requestReadTimeout 读取请求体的时限：连接后迟迟不发请求的客户端不应长期占用处理协程。
+	requestReadTimeout = 10 * time.Second
+	// MaxRequestDuration 单个请求处理时长的硬上限。各方法自己的预算由 handler 设定，
+	// 且必须小于该值，否则会在这里被提前截断。
+	MaxRequestDuration = 6 * time.Minute
+	// responseWriteGrace 处理结束（含因超时结束）后留给回写响应的时间。
+	responseWriteGrace = 15 * time.Second
+)
 
 type Handler func(context.Context, Request) Response
 
@@ -65,7 +75,7 @@ func (s *Server) serve(ctx context.Context) {
 		go func() {
 			defer s.workers.Done()
 			defer conn.Close()
-			_ = conn.SetDeadline(time.Now().Add(2 * time.Minute))
+			_ = conn.SetDeadline(time.Now().Add(requestReadTimeout))
 			var request Request
 			decoder := json.NewDecoder(io.LimitReader(conn, maxRPCRequestBytes))
 			if err := decoder.Decode(&request); err != nil {
@@ -76,7 +86,9 @@ func (s *Server) serve(ctx context.Context) {
 				_ = json.NewEncoder(conn).Encode(ErrorResponse(fmt.Errorf("不支持的 RPC 版本: %d", request.Version)))
 				return
 			}
-			requestCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+			// 连接时限必须晚于处理时限：处理因超时返回后，仍要把各进程的结果写回客户端。
+			_ = conn.SetDeadline(time.Now().Add(MaxRequestDuration + responseWriteGrace))
+			requestCtx, cancel := context.WithTimeout(ctx, MaxRequestDuration)
 			defer cancel()
 			response := s.handler(requestCtx, request)
 			response.Version = ProtocolVersion

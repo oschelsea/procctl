@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -86,4 +87,80 @@ func TestSetupLoggingConcurrentSafe(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+// 命令行操作与后台控制器写同一个日志文件：命令行一侧不能滚动，也不能长期占着文件句柄，
+// 否则控制器滚动时在 Windows 上会因文件被占用而失败、在 Unix 上会把日志写进已归档的文件。
+func TestSharedLogWriterNeverRotatesAndFollowsRotation(t *testing.T) {
+	dir := t.TempDir()
+	active := filepath.Join(dir, "procctl.log")
+	archived := filepath.Join(dir, "procctl.1.log")
+
+	// 控制器一侧：很小的滚动阈值，先写满一行。
+	controller := newSizeRollingWriter(dir, "procctl", 64, 3)
+	defer controller.Close()
+	if _, err := controller.Write([]byte(strings.Repeat("c", 60) + "\n")); err != nil {
+		t.Fatal(err)
+	}
+
+	client := newSharedLogWriter(dir, "procctl")
+	defer client.Close()
+	if _, err := client.Write([]byte(strings.Repeat("x", 200) + "\n")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(archived); err == nil {
+		t.Fatal("command-line writer rotated the controller's log file")
+	}
+
+	// 控制器随后滚动：命令行进程没有占用文件，滚动必须成功。
+	if _, err := controller.Write([]byte("controller after rollover\n")); err != nil {
+		t.Fatal(err)
+	}
+	old, err := os.ReadFile(archived)
+	if err != nil {
+		t.Fatalf("controller could not rotate while a command-line writer was alive: %v", err)
+	}
+	if !strings.Contains(string(old), strings.Repeat("x", 200)) {
+		t.Fatalf("archived file lost the command-line output: %q", old)
+	}
+
+	// 滚动之后命令行进程的输出落在新的当前文件里，而不是已归档的文件。
+	if _, err := client.Write([]byte("client after rollover\n")); err != nil {
+		t.Fatal(err)
+	}
+	current, err := os.ReadFile(active)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"controller after rollover", "client after rollover"} {
+		if !strings.Contains(string(current), want) {
+			t.Fatalf("active log file missing %q: %q", want, current)
+		}
+	}
+	if old, _ = os.ReadFile(archived); strings.Contains(string(old), "client after rollover") {
+		t.Fatal("command-line output was written to the archived file")
+	}
+}
+
+func TestSetupClientLoggingUsesSharedWriter(t *testing.T) {
+	t.Setenv("LOGGING_DIR", t.TempDir())
+	previous := slog.Default()
+	t.Cleanup(func() {
+		CloseLogWriter()
+		slog.SetDefault(previous)
+	})
+	SetupClientLogging()
+	logWriterMu.Lock()
+	shared := logWriter != nil && logWriter.shared
+	logWriterMu.Unlock()
+	if !shared {
+		t.Fatal("SetupClientLogging must not install a rotating writer")
+	}
+	SetupLogging()
+	logWriterMu.Lock()
+	shared = logWriter != nil && logWriter.shared
+	logWriterMu.Unlock()
+	if shared {
+		t.Fatal("SetupLogging must install the rotating writer owned by the controller")
+	}
 }

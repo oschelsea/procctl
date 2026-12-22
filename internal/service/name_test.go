@@ -37,3 +37,27 @@ func mustGetwd(t *testing.T) string {
 	}
 	return wd
 }
+
+// 服务名只由目录名生成；确认“本目录已登记为服务”时必须再比对登记的产品目录。
+func TestSameProductDir(t *testing.T) {
+	base := t.TempDir()
+	dirA := filepath.Join(base, "a", "product")
+	dirB := filepath.Join(base, "b", "product")
+	for _, dir := range []string{dirA, dirB} {
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if productServiceName(dirA) != productServiceName(dirB) {
+		t.Fatal("test setup expects both directories to map to the same service name")
+	}
+	if sameProductDir(dirA, dirB) {
+		t.Fatal("directories with the same basename under different parents are different products")
+	}
+	if !sameProductDir(dirA, filepath.Join(dirA, "..", "product")) {
+		t.Fatal("equivalent spellings of the same directory should match")
+	}
+	if sameProductDir("", dirA) || sameProductDir(dirA, "") {
+		t.Fatal("an empty path never matches")
+	}
+}

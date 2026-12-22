@@ -132,13 +132,15 @@ func TestControllerWaitsForInitialStartRetryBeforeStartingDependent(t *testing.T
 func TestControllerSerializesStartProcessAndStopAll(t *testing.T) {
 	dependency := supervisorTestSpec(t, "serial-dependency", "sleep")
 	dependency.Restart.Policy = config.RestartNever
+	// 阈值足够大：依赖在测试期间始终停留在 STARTING（未就绪也未判定为不健康），
+	// 使 StartProcess 持续占用操作门，直到 startCtx 被取消。
 	dependency.Health = config.HealthSpec{
 		Type:             config.HealthTCP,
 		Address:          "127.0.0.1:1",
 		InitialDelay:     0,
 		Interval:         20 * time.Millisecond,
 		Timeout:          10 * time.Millisecond,
-		FailureThreshold: 1,
+		FailureThreshold: 100000,
 	}
 	service := supervisorTestSpec(t, "serial-service", "sleep")
 	service.Dependencies = []string{dependency.Name}
@@ -151,7 +153,7 @@ func TestControllerSerializesStartProcessAndStopAll(t *testing.T) {
 	startDone := make(chan error, 1)
 	go func() { startDone <- controller.StartProcess(startCtx, service.Name) }()
 	waitSnapshot(t, controller.supervisors[dependency.Name], 3*time.Second, func(snapshot ProcessSnapshot) bool {
-		return snapshot.PID > 0 && snapshot.Health == HealthUnhealthy
+		return snapshot.PID > 0 && snapshot.Phase == PhaseStarting && snapshot.LastError != ""
 	})
 
 	stopCtx, cancelStop := context.WithTimeout(context.Background(), 10*time.Second)
@@ -389,4 +391,54 @@ func TestControllerRestartDiamondDependency(t *testing.T) {
 		}
 	}
 	_ = controller.Shutdown(ctx)
+}
+
+// never 策略的进程健康检查达到失败阈值后保持 RUNNING/UNHEALTHY，不会被重启也不会进入 FAILED。
+// 启动编排必须就此收敛并让下游失败，而不是无限等待（StartAll 的 ctx 没有超时）。
+func TestControllerStartAllConvergesWhenNeverPolicyProcessUnhealthy(t *testing.T) {
+	dependency := supervisorTestSpec(t, "never-unhealthy", "sleep")
+	dependency.Restart.Policy = config.RestartNever
+	dependency.Health = config.HealthSpec{
+		Type:             config.HealthTCP,
+		Address:          "127.0.0.1:1",
+		InitialDelay:     0,
+		Interval:         20 * time.Millisecond,
+		Timeout:          10 * time.Millisecond,
+		FailureThreshold: 1,
+	}
+	service := supervisorTestSpec(t, "never-unhealthy-dependent", "sleep")
+	service.Dependencies = []string{dependency.Name}
+	controller, err := NewController([]config.ProcessSpec{service, dependency}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		shutCtx, shutCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer shutCancel()
+		_ = controller.Shutdown(shutCtx)
+	}()
+
+	done := make(chan []ProcessOperationResult, 1)
+	go func() { done <- controller.StartAll(context.Background()) }()
+	var results []ProcessOperationResult
+	select {
+	case results = <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("StartAll did not converge for a never-policy process that stays unhealthy")
+	}
+	resultByName := make(map[string]error, len(results))
+	for _, result := range results {
+		resultByName[result.Name] = result.Err
+	}
+	if resultByName[dependency.Name] == nil || resultByName[service.Name] == nil {
+		t.Fatalf("unhealthy dependency must fail itself and its dependents: %+v", results)
+	}
+	// 进程本身不应被杀死：never 策略只报告不健康并继续探测。
+	snapshot, _ := controller.Snapshot(dependency.Name)
+	if snapshot.Phase != PhaseRunning || snapshot.Health != HealthUnhealthy || snapshot.PID <= 0 {
+		t.Fatalf("never-policy process should stay running and unhealthy: %+v", snapshot)
+	}
+	if dependent, _ := controller.Snapshot(service.Name); dependent.Generation != 0 || dependent.Phase != PhaseFailed {
+		t.Fatalf("dependent was started despite unhealthy dependency: %+v", dependent)
+	}
 }
