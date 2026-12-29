@@ -5,6 +5,7 @@ package process
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -45,7 +46,7 @@ func TestConfigureVisibleConsoleCommandLineUsesDisplayName(t *testing.T) {
 	}
 	cmd := exec.Command("cmd")
 	configureVisibleConsoleCommandLine(cmd, spec)
-	want := `cmd /d /c start /wait "云管 Nacos" cmd /d /c call "D:\MapGIS Cloud\bin\startup.cmd" -m standalone & exit /b 1`
+	want := `cmd /d /c start /wait "云管 Nacos" cmd /d /s /c ^"^"D:\MapGIS Cloud\bin\startup.cmd^" -m standalone^" & exit /b 1`
 	if got := cmd.SysProcAttr.CmdLine; got != want {
 		t.Fatalf("命令行 = %q，want %q", got, want)
 	}
@@ -67,8 +68,12 @@ func TestVisibleConsoleSanitizesTitleAndRejectsNewlineArgs(t *testing.T) {
 	if got := visibleConsoleTitle(spec); strings.ContainsAny(got, "\"%\r\n") {
 		t.Fatalf("visibleConsoleTitle 未过滤危险字符: %q", got)
 	}
-	if _, err := NewOSProcessRunner().Start(spec, 1); err == nil {
-		t.Fatal("预期拒绝含换行符的可见控制台参数")
+	if _, err := NewOSProcessRunner().Start(spec, 1); err == nil || !strings.Contains(err.Error(), "参数包含换行符") {
+		t.Fatalf("预期拒绝含换行符的可见控制台参数: %v", err)
+	}
+	spec.Exec.Command, spec.Exec.Args = "app.exe\r\ncalc.exe", nil
+	if _, err := NewOSProcessRunner().Start(spec, 1); err == nil || !strings.Contains(err.Error(), "命令包含换行符") {
+		t.Fatalf("预期拒绝含换行符的可见控制台命令: %v", err)
 	}
 }
 
@@ -166,8 +171,27 @@ func readReport(t *testing.T, path string) ioReport {
 	return report
 }
 
+// runVisibleConsole 用可见控制台模式的命令行运行 spec 并等待其结束。命令行交给真实的 cmd 执行；
+// 与正式命令行的唯一区别是 start 加了 /b，避免测试时弹出窗口。
+func runVisibleConsole(t *testing.T, spec config.ProcessSpec) error {
+	t.Helper()
+	spec.Exec.VisibleConsole = true
+	cmd := exec.Command("cmd")
+	cmd.Dir, cmd.Env = spec.Exec.WorkingDir, mergeEnvironment(spec.Exec.Environment)
+	setupSysProcAttr(cmd, false)
+	configureVisibleConsoleCommandLine(cmd, spec)
+	line := strings.Replace(cmd.SysProcAttr.CmdLine, "start /wait ", "start /b /wait ", 1)
+	if line == cmd.SysProcAttr.CmdLine {
+		t.Fatalf("unexpected command line: %s", line)
+	}
+	cmd.SysProcAttr.CmdLine = line
+	output, err := cmd.CombinedOutput()
+	t.Logf("%s\n%s", line, output)
+	return err
+}
+
 // 批处理由 cmd 执行，参数中的特殊字符会被它再解释一遍：& 变成另一条命令，%NAME% 被展开，^ 丢失。
-// 配置里写的是什么，脚本转交给程序的就应该是什么。
+// 配置里写的是什么，脚本转交给程序的就应该是什么，与启动方式、命令的写法无关。
 func TestBatchArgumentsAreNotInterpretedByCmd(t *testing.T) {
 	t.Setenv("PROCCTL_PROBE", "expanded")
 	for name, args := range map[string][]string{
@@ -175,44 +199,100 @@ func TestBatchArgumentsAreNotInterpretedByCmd(t *testing.T) {
 		"separator":          {"http://127.0.0.1/stop?a=1&token=x", "after"},
 		"injected command":   {"x&echo injected>injected.txt"},
 		"variable":           {"%PROCCTL_PROBE%", "100%", "%d-%m"},
-		"escape":             {"^start", "a^b", "a^^b"},
+		"escape":             {"^start", "a^b", "a^^b", "^", "a ^& b"},
 		"redirection":        {"<in", ">injected.txt", "a|b"},
 		"quotes":             {`say "a&b"`, `"&"`},
 		"trailing backslash": {`C:\my data\`, "a&b", "last"},
 		"backslash percent":  {`C:\%PROCCTL_PROBE%\`, "last"},
+		"parentheses":        {"(a)", "!PROCCTL_PROBE!", ")"},
 		"empty":              {"", "a&b", ""},
 		"unicode":            {"中文&参数", "空 格"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			spec, report := ioSpec(t, "dump")
-			dir := filepath.Join(t.TempDir(), "a & b 100%") // 脚本所在目录同样可能带特殊字符
-			if err := os.Mkdir(dir, 0o755); err != nil {
-				t.Fatal(err)
-			}
+			dir := filepath.Join(t.TempDir(), "a & b,c=d 100%") // 脚本所在目录同样可能带特殊字符
+			requireNoError(t, os.MkdirAll(dir, 0o755))
+			requireNoError(t, os.MkdirAll(filepath.Join(spec.Exec.WorkingDir, "bin"), 0o755))
 			writeForwarder(t, filepath.Join(dir, "tool.cmd"))
-			// 省略扩展名、从 PATH 中找到，与命令写成 npm 时相同。
+			writeForwarder(t, filepath.Join(spec.Exec.WorkingDir, "bin", "local.cmd"))
 			t.Setenv("PATH", dir+";"+os.Getenv("PATH"))
-			spec.Exec.Command, spec.Exec.Args = "tool", args
+			spec.Exec.Args, spec.Shutdown.Args = args, args
 			spec.Exec.Environment["GO_IO_EXIT"] = "7"
-			if exit := startIO(t, spec).Wait(); exit.Code != 7 {
-				t.Errorf("exit = %+v", exit)
-			}
-			if got := readReport(t, report).Args; !slices.Equal(got, args) {
-				t.Errorf("start: args = %q, want %q", got, args)
-			}
 
-			requireNoError(t, os.Remove(report))
-			spec.Shutdown.Command, spec.Shutdown.Args = filepath.Join(dir, "tool"), args
-			if !runShutdownCommand(testCtx(t, 20*time.Second), spec) {
-				t.Error("the shutdown command did not run")
+			check := func(how string) {
+				t.Helper()
+				if got := readReport(t, report).Args; !slices.Equal(got, args) {
+					t.Errorf("%s: args = %q, want %q", how, got, args)
+				}
+				requireNoError(t, os.Remove(report))
 			}
-			if got := readReport(t, report).Args; !slices.Equal(got, args) {
-				t.Errorf("shutdown: args = %q, want %q", got, args)
+			for _, command := range []string{
+				"tool",                         // 省略扩展名、从 PATH 中找到，与命令写成 npm 时相同
+				filepath.Join(dir, "tool.cmd"), // 完整路径
+				filepath.Join(dir, "tool"),     // 完整路径，省略扩展名
+				`bin\local`,                    // 相对于工作目录，省略扩展名
+				`.\bin\local.cmd`,              // 相对于工作目录
+			} {
+				spec.Exec.Command, spec.Shutdown.Command = command, command
+				if exit := startIO(t, spec).Wait(); exit.Code != 7 {
+					t.Errorf("start %s: exit = %+v", command, exit)
+				}
+				check("start " + command)
+				if !runShutdownCommand(testCtx(t, 20*time.Second), spec) {
+					t.Errorf("shutdown %s: the command did not run", command)
+				}
+				check("shutdown " + command)
+				// 末尾的失败哨兵使退出码固定为 1，on-failure 才能把被关闭的窗口识别为异常退出。
+				var exit *exec.ExitError
+				if err := runVisibleConsole(t, spec); !errors.As(err, &exit) || exit.ExitCode() != 1 {
+					t.Errorf("visible console %s: %v", command, err)
+				}
+				check("visible console " + command)
 			}
 			if _, err := os.Stat(filepath.Join(spec.Exec.WorkingDir, "injected.txt")); err == nil {
 				t.Error("an argument was executed as a command")
 			}
 		})
+	}
+}
+
+// 从 PATH 找到的脚本要能通过 %~dp0 定位自己：给命令名加上引号后，cmd 会把它展开成当前目录。
+func TestBatchOnPathFindsItsOwnDirectory(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "tool dir")
+	requireNoError(t, os.Mkdir(dir, 0o755))
+	requireNoError(t, os.WriteFile(filepath.Join(dir, "whereami.cmd"), []byte("@echo %~dp0>here.txt\r\n"), 0o644))
+	t.Setenv("PATH", dir+";"+os.Getenv("PATH"))
+	spec := fakeSpec("web")
+	spec.Exec = config.ExecSpec{Command: "whereami", WorkingDir: t.TempDir()}
+	check := func(how string) {
+		t.Helper()
+		here := filepath.Join(spec.Exec.WorkingDir, "here.txt")
+		data, err := os.ReadFile(here)
+		requireNoError(t, err)
+		if got := strings.TrimSpace(string(data)); got != dir+`\` {
+			t.Errorf("%s: %%~dp0 = %q, want %q", how, got, dir+`\`)
+		}
+		requireNoError(t, os.Remove(here))
+	}
+	startIO(t, spec).Wait()
+	check("start")
+	_ = runVisibleConsole(t, spec)
+	check("visible console")
+}
+
+func TestCommandFile(t *testing.T) {
+	for _, c := range []struct{ path, dir, want string }{
+		{`C:\app\run`, `D:\work`, `C:\app\run`},
+		{`bin\run`, `D:\work`, `D:\work\bin\run`},
+		{`.\run`, `D:\work`, `D:\work\run`},
+		{`\bin\run`, `D:\work`, `D:\bin\run`},
+		{`C:run`, `D:\work`, `C:run`},
+		{`bin\run`, ``, `bin\run`},
+		{``, `D:\work`, `D:\work`},
+	} {
+		if got := commandFile(&exec.Cmd{Path: c.path, Dir: c.dir}); got != c.want {
+			t.Errorf("commandFile(%q in %q) = %q, want %q", c.path, c.dir, got, c.want)
+		}
 	}
 }
 

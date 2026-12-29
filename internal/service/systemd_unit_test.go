@@ -1,6 +1,9 @@
 package service
 
 import (
+	"errors"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -76,5 +79,62 @@ func TestSystemdUnitWorkingDirectoryRoundTrip(t *testing.T) {
 	}
 	if _, ok := systemdUnitWorkingDirectory("[Service]\nExecStart=/bin/true\n"); ok {
 		t.Fatal("unit without WorkingDirectory must not be attributed to any product directory")
+	}
+}
+
+// 服务停不下来时不能删除 unit：控制器会变成无人管理的进程，也无法再用 systemctl 停止它。
+func TestRemoveSystemdUnit(t *testing.T) {
+	failure := errors.New("exit status 1")
+	for name, tc := range map[string]struct {
+		disableErr error
+		state      string
+		unitExists bool
+		removed    bool
+		calls      string
+	}{
+		"stopped":                        {unitExists: true, removed: true, calls: "disable --now app; daemon-reload"},
+		"unit already gone":              {removed: true, calls: "disable --now app; daemon-reload"},
+		"still running":                  {disableErr: failure, state: "active\n", unitExists: true, calls: "disable --now app; is-active app"},
+		"still stopping":                 {disableErr: failure, state: "deactivating\n", unitExists: true, calls: "disable --now app; is-active app"},
+		"stopped but not fully disabled": {disableErr: failure, state: "inactive\n", unitExists: true, removed: true, calls: "disable --now app; is-active app; daemon-reload"},
+		"stopped with a failure":         {disableErr: failure, state: "failed\n", unitExists: true, removed: true, calls: "disable --now app; is-active app; daemon-reload"},
+		"systemd is not running":         {disableErr: failure, state: "System has not been booted with systemd as init system", unitExists: true, removed: true, calls: "disable --now app; is-active app; daemon-reload"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			unit := filepath.Join(t.TempDir(), "app.service")
+			if tc.unitExists {
+				if err := os.WriteFile(unit, nil, 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var calls []string
+			code := removeSystemdUnit("app", unit, func(args ...string) ([]byte, error) {
+				calls = append(calls, strings.Join(args, " "))
+				switch args[0] {
+				case "disable":
+					return nil, tc.disableErr
+				case "is-active":
+					return []byte(tc.state), failure
+				}
+				return nil, nil
+			})
+			if _, err := os.Stat(unit); os.IsNotExist(err) != tc.removed || (code == 0) != tc.removed {
+				t.Errorf("exit code = %d, stat = %v; want removed = %v", code, err, tc.removed)
+			}
+			if got := strings.Join(calls, "; "); got != tc.calls {
+				t.Errorf("systemctl calls = %q, want %q", got, tc.calls)
+			}
+		})
+	}
+}
+
+// unit 文件删不掉时必须报告失败，不能声称已经卸载。
+func TestRemoveSystemdUnitReportsFailure(t *testing.T) {
+	unit := filepath.Join(t.TempDir(), "app.service")
+	if err := os.MkdirAll(filepath.Join(unit, "occupied"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if code := removeSystemdUnit("app", unit, func(...string) ([]byte, error) { return nil, nil }); code != 1 {
+		t.Errorf("exit code = %d, want 1", code)
 	}
 }

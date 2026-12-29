@@ -12,8 +12,6 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/gofrs/flock"
-
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc"
 	"golang.org/x/sys/windows/svc/mgr"
@@ -117,14 +115,9 @@ func RunService(configFile, workdir string) int {
 		return 1
 	}
 
-	lock := flock.New(filepath.Join(dataDir, app.LockFileName))
-	locked, err := lock.TryLock()
+	lock, err := app.AcquireInstanceLock(dataDir)
 	if err != nil {
 		slog.Error("获取进程锁失败", "err", err)
-		return 1
-	}
-	if !locked {
-		slog.Error("当前目录下已有进程控制器实例在运行")
 		return 1
 	}
 	defer func() { _ = lock.Unlock() }()

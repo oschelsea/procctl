@@ -183,17 +183,26 @@ func (r *PidRegistry) All() []PidRecord {
 func (r *PidRegistry) Survivors() []string {
 	var survivors []string
 	for _, rec := range r.All() {
-		for _, identity := range append([]ProcessIdentity{{Pid: rec.Pid, CreateTime: rec.CreateTime}}, rec.Leftovers...) {
-			if identity.Pid <= 0 || identity.CreateTime <= 0 {
-				continue
-			}
-			if (treeMember{pid: identity.Pid, createTime: identity.CreateTime}).alive() {
-				survivors = append(survivors, fmt.Sprintf("%s(PID %d)", rec.Name, identity.Pid))
-			}
+		for _, pid := range rec.alivePids() {
+			survivors = append(survivors, fmt.Sprintf("%s(PID %d)", rec.Name, pid))
 		}
 	}
 	sort.Strings(survivors)
 	return survivors
+}
+
+// alivePids 返回该记录登记的进程中身份已确认、仍在运行的 PID。
+func (r PidRecord) alivePids() []int {
+	var pids []int
+	for _, identity := range append([]ProcessIdentity{{Pid: r.Pid, CreateTime: r.CreateTime}}, r.Leftovers...) {
+		if identity.Pid <= 0 || identity.CreateTime <= 0 {
+			continue
+		}
+		if (treeMember{pid: identity.Pid, createTime: identity.CreateTime}).alive() {
+			pids = append(pids, identity.Pid)
+		}
+	}
+	return pids
 }
 
 // saveLocked 原子写入注册表文件（调用者需持有锁）。

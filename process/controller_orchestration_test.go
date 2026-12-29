@@ -1,7 +1,10 @@
 package process
 
 import (
+	"context"
 	"errors"
+	"path/filepath"
+	"sort"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -216,6 +219,54 @@ func TestShutdownGate(t *testing.T) {
 	}
 	if !c.IsShuttingDown() {
 		t.Error("shutdown gate was reopened")
+	}
+}
+
+// 停止的预算用完后，还没来得及停的进程必须如实报告。没有实例在运行的也可能需要停止：
+// 退避中的到时间会自行重启，主进程已退出的可能还留着它启动的服务。
+func TestStopAllReportsProcessesItNeverReached(t *testing.T) {
+	runner := newFakeRunner()
+	crash, done, idle := fakeSpec("backoff"), fakeSpec("done"), fakeSpec("idle")
+	crash.Restart.InitialDelay, crash.Restart.MaxDelay = time.Hour, time.Hour
+	failed := fakeSpec("failed")
+	failed.Restart.Policy = config.RestartNever
+	runner.onStart = func(name string, _ uint64) (int, bool) {
+		return map[string]int{"backoff": 1, "failed": 1}[name], name != "running"
+	}
+	c := fakeController(t, runner, nil, fakeSpec("running"), crash, done, failed, idle)
+	ctx := testCtx(t, waitLimit)
+	for name, phase := range map[string]Phase{"running": PhaseRunning, "backoff": PhaseBackoff, "done": PhaseStopped, "failed": PhaseFailed} {
+		requireNoError(t, c.supervisors[name].Start(ctx))
+		waitSnapshot(t, c.supervisors[name], waitLimit, inPhase(phase))
+	}
+	expired, cancel := context.WithCancel(ctx)
+	cancel()
+	unreached := func() string {
+		var names []string
+		for _, result := range c.stopAllLocked(expired) {
+			if result.Err == nil || !strings.Contains(result.Err.Error(), "尚未停止") {
+				t.Errorf("%s: err = %v", result.Name, result.Err)
+			}
+			names = append(names, result.Name)
+		}
+		sort.Strings(names)
+		return strings.Join(names, " ")
+	}
+	if got := unreached(); got != "backoff running" {
+		t.Errorf("reported = %q", got)
+	}
+
+	// done 的主进程已正常退出，但它启动的服务还在运行。
+	c.registry = NewPidRegistry(filepath.Join(t.TempDir(), "pids.json"))
+	service := startTreeSurvivor(t)
+	c.registry.RecordLeftovers("done", []treeMember{service})
+	if got := unreached(); got != "backoff done running" {
+		t.Errorf("with a leftover service: reported = %q", got)
+	}
+	forceKillProcess(service.pid)
+	waitPidGone(service.pid, 10*time.Second)
+	if got := unreached(); got != "backoff running" {
+		t.Errorf("after the service exited: reported = %q", got)
 	}
 }
 

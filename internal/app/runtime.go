@@ -4,6 +4,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -37,18 +38,43 @@ const (
 	exitCodePanic = 2
 )
 
+// ErrInstanceRunning 实例锁已被占用：本数据目录已有控制器（或离线清理）在运行。
+var ErrInstanceRunning = errors.New("当前目录下已有进程控制器实例在运行")
+
+// instanceLockWait 取得实例锁的等待时限；测试中可调整。
+//
+// stop、restart、start 通过瞬间占用实例锁来判断控制器是否在运行，恰好此时启动的控制器不能因此
+// 认为已有实例在运行而退出，所以要重试几次。时限又必须很短：同时执行的几条 start 各拉起一个控制器，
+// 没抢到锁的若迟迟不退出，等抢到的那个被 stop 停下，它就会取得锁，把刚停掉的产品又启动起来。
+var instanceLockWait = 50 * time.Millisecond
+
+// AcquireInstanceLock 取得数据目录的实例锁，调用方退出前负责释放。锁一直被占用时返回 ErrInstanceRunning。
+func AcquireInstanceLock(dir string) (*flock.Flock, error) {
+	lock := flock.New(filepath.Join(dir, LockFileName))
+	ctx, cancel := context.WithTimeout(context.Background(), instanceLockWait)
+	defer cancel()
+	locked, err := lock.TryLockContext(ctx, 10*time.Millisecond)
+	switch {
+	case locked:
+		return lock, nil
+	case err == nil || errors.Is(err, context.DeadlineExceeded):
+		return nil, ErrInstanceRunning
+	default:
+		return nil, err
+	}
+}
+
 // RunController 以交互模式或前台守护模式运行控制器（持有实例锁），返回进程退出码。
 func RunController(configFile string, daemonMode bool, dir string) int {
-	lock := flock.New(filepath.Join(dir, LockFileName))
-	locked, err := lock.TryLock()
+	lock, err := AcquireInstanceLock(dir)
+	if errors.Is(err, ErrInstanceRunning) {
+		slog.Error("无法获取进程锁，当前目录下已有进程控制器实例在运行")
+		fmt.Fprintln(os.Stderr, "错误：当前目录下已有进程控制器实例在运行，请先关闭后再启动（清理操作同理）")
+		return 1
+	}
 	if err != nil {
 		slog.Error("获取进程锁失败", "err", err)
 		fmt.Fprintf(os.Stderr, "错误：获取进程锁失败: %v\n", err)
-		return 1
-	}
-	if !locked {
-		slog.Error("无法获取进程锁，当前目录下已有进程控制器实例在运行")
-		fmt.Fprintln(os.Stderr, "错误：当前目录下已有进程控制器实例在运行，请先关闭后再启动（清理操作同理）")
 		return 1
 	}
 	var unlockOnce sync.Once

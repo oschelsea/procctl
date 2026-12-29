@@ -176,6 +176,102 @@ func TestOperationsDuringReaping(t *testing.T) {
 	}
 }
 
+// 重启与停止给旧实例的子进程同样的收尾时间：主进程先退出就立即强制终止它们，会丢失尚未写完的数据。
+func TestRestartLetsChildrenFinishWithinGrace(t *testing.T) {
+	marker := filepath.Join(t.TempDir(), "finished")
+	s, registry, child := startTree(t, leaderOnlyRunner{}, "outlive_parent", func(spec *config.ProcessSpec) {
+		spec.Exec.Environment["GO_HELPER_DELAY"] = "1s"
+		spec.Exec.Environment["GO_HELPER_MARKER_FILE"] = marker
+	})
+	time.Sleep(300 * time.Millisecond) // 等子进程完成信号设置
+	if err := s.Restart(testCtx(t, 20*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Errorf("the child was killed before it could finish: %v", err)
+	}
+	if model.IsPidAlive(child) {
+		t.Errorf("child %d of the old instance is still running next to the new one", child)
+	}
+	requireSecondInstance(t, s, registry)
+}
+
+// 不肯退出的子进程最多保留 leftoverTreeGrace，之后被终止，重启照常完成；同时等待的多个重启都得到应答。
+func TestRestartTerminatesStubbornChildren(t *testing.T) {
+	s, registry, child := startTree(t, leaderOnlyRunner{}, "term_ignore", nil)
+	time.Sleep(300 * time.Millisecond)
+	ctx := testCtx(t, 30*time.Second)
+	started := time.Now()
+	restarted := make(chan error, 1)
+	go func() { restarted <- s.Restart(ctx) }()
+	waitReaping(t, s)
+	if got := s.Snapshot(); got.DesiredState != DesiredUp || got.LastError != "" {
+		t.Errorf("state while the old instance winds down = %+v", got)
+	}
+	if err := <-restarted; err != nil {
+		t.Fatal(err)
+	}
+	if elapsed := time.Since(started); elapsed < leftoverTreeGrace || elapsed > leftoverTreeGrace+8*time.Second {
+		t.Errorf("restart took %s, want about %s", elapsed, leftoverTreeGrace)
+	}
+	if model.IsPidAlive(child) {
+		t.Errorf("child %d of the old instance is still running next to the new one", child)
+	}
+	requireSecondInstance(t, s, registry)
+}
+
+func requireSecondInstance(t *testing.T, s *ProcessSupervisor, registry *PidRegistry) {
+	t.Helper()
+	got := s.Snapshot()
+	if got.Phase != PhaseRunning || got.Generation != 2 || got.PID <= 0 {
+		t.Errorf("state after restart = %+v", got)
+	}
+	if record, ok := registry.Get("tree"); !ok || record.Pid != got.PID || len(record.Leftovers) != 0 {
+		t.Errorf("registry after restart = %+v", record)
+	}
+}
+
+// 重启正在等旧实例的子进程收尾时又收到别的操作：以后到的为准，被取代的重启立即得到答复，不会再拉起实例。
+func TestOperationsWhileRestartIsReaping(t *testing.T) {
+	for name, tc := range map[string]struct {
+		operation func(*ProcessSupervisor, context.Context) error
+		restart   error // 先前的重启得到的结果
+		result    error
+		stopped   bool
+	}{
+		"stop":    {operation: (*ProcessSupervisor).Stop, restart: ErrOperationSuperseded, stopped: true},
+		"restart": {operation: (*ProcessSupervisor).Restart, restart: ErrOperationSuperseded},
+		"start":   {operation: (*ProcessSupervisor).Start},
+		"shutdown": {
+			operation: func(s *ProcessSupervisor, _ context.Context) error { s.refuseStarts(); return nil },
+			restart:   errShuttingDown, stopped: true,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, registry, child := startTree(t, leaderOnlyRunner{}, "term_ignore", nil)
+			time.Sleep(300 * time.Millisecond)
+			ctx := testCtx(t, 30*time.Second)
+			restarted := make(chan error, 1)
+			go func() { restarted <- s.Restart(ctx) }()
+			waitReaping(t, s)
+			if err := tc.operation(s, ctx); err != nil {
+				t.Errorf("%s = %v", name, err)
+			}
+			if err := <-restarted; !errors.Is(err, tc.restart) {
+				t.Errorf("the superseded restart = %v, want %v", err, tc.restart)
+			}
+			if tc.stopped {
+				requireStopped(t, s, registry, child)
+				return
+			}
+			if model.IsPidAlive(child) {
+				t.Errorf("child %d of the old instance is still running", child)
+			}
+			requireSecondInstance(t, s, registry)
+		})
+	}
+}
+
 // 停止失败后主进程才退出：没有终止流程在运行了，它的子进程仍要终止，状态随后变为 STOPPED。
 func TestLateExitAfterStopFailureTerminatesChildren(t *testing.T) {
 	refused := errors.New("拒绝终止")

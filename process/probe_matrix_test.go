@@ -33,6 +33,17 @@ func TestHTTPProbeStatusCodes(t *testing.T) {
 	}
 }
 
+// 端口被另一种协议的服务占用时，它的应答第二段碰巧是 2xx 也不能算健康。
+func TestHTTPProbeRequiresHTTPStatusLine(t *testing.T) {
+	for _, response := range []string{"QUEUE 250 ready\r\n", "220 220 mail ESMTP\r\n", "http 200 OK\r\n", "HTTP/1.1\r\n", "\r\n"} {
+		address := serveProbeOnce(t, func(conn net.Conn) { fmt.Fprint(conn, response) })
+		err := NewNetworkHealthProber().Probe(testCtx(t, waitLimit), httpSpec(address))
+		if err == nil || !strings.Contains(err.Error(), "无效 HTTP 状态行") {
+			t.Errorf("response %q: err = %v", response, err)
+		}
+	}
+}
+
 // 请求行、Host 头与路径必须合法：路径缺少前导斜杠时自动补全，查询串保留。
 func TestHTTPProbeRequest(t *testing.T) {
 	for path, want := range map[string]string{"": "/", "/": "/", "health": "/health", "/live?full=1": "/live?full=1"} {

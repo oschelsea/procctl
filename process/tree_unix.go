@@ -7,10 +7,13 @@ import (
 	"fmt"
 	"log/slog"
 	"os/exec"
+	"runtime"
 	"syscall"
 	"time"
 
 	gopsprocess "github.com/shirou/gopsutil/v4/process"
+
+	"procctl/model"
 )
 
 // setupSysProcAttr 将子进程设置为新进程组的组长，
@@ -31,7 +34,7 @@ func terminateProcessTree(ctx context.Context, root treeMember, grace time.Durat
 
 	_ = syscall.Kill(target, syscall.SIGTERM)
 
-	if waitTreeGone(ctx, func() bool { return signalable(target) }, grace) {
+	if waitTreeGone(ctx, func() bool { return targetAlive(target) }, grace) {
 		return
 	}
 	slog.Warn(fmt.Sprintf("强制终止进程组: pid=%d，信号目标 %d", root.pid, target))
@@ -82,6 +85,41 @@ func signalable(target int) bool {
 	return err == nil || err == syscall.EPERM
 }
 
+// targetAlive 检查 kill 的目标中是否还有仍在运行的进程。只剩僵尸进程时也算全部退出：
+// 它们能接收信号却不会再消失，等下去只会白白用完优雅停止的时长，见 model.IsZombie。
+func targetAlive(target int) bool {
+	if !signalable(target) {
+		return false
+	}
+	if target > 0 {
+		return !model.IsZombie(target)
+	}
+	return !onlyZombies(-target)
+}
+
+// onlyZombies 判断进程组中是否只剩僵尸进程。枚举不到任何成员时返回 false，按仍有进程在运行处理。
+func onlyZombies(group int) bool {
+	if runtime.GOOS != "linux" || model.IsPidAlive(group) {
+		return false
+	}
+	pids, err := gopsprocess.Pids()
+	if err != nil {
+		return false
+	}
+	found := false
+	for _, candidate := range pids {
+		pid := int(candidate)
+		if pgid, err := syscall.Getpgid(pid); err != nil || pgid != group {
+			continue
+		}
+		if !model.IsZombie(pid) {
+			return false
+		}
+		found = true
+	}
+	return found
+}
+
 // collectLeftoverMembers 返回主进程 leaderPID 退出后仍留在其进程组中的进程。
 //
 // 本控制器启动的实例都是进程组组长，子孙进程默认留在同一个进程组里。
@@ -109,7 +147,7 @@ func collectLeftoverMembers(leaderPID int, leaderCreateTime int64) []treeMember 
 			continue
 		}
 		pgid, err := syscall.Getpgid(pid)
-		if err != nil || pgid != leaderPID {
+		if err != nil || pgid != leaderPID || model.IsZombie(pid) {
 			continue
 		}
 		member := newTreeMember(pid)

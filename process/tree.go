@@ -8,6 +8,8 @@ import (
 	"time"
 
 	gopsprocess "github.com/shirou/gopsutil/v4/process"
+
+	"procctl/model"
 )
 
 const (
@@ -91,6 +93,9 @@ func newTreeMember(pid int) treeMember {
 
 // alive 判断该成员是否仍是采集时的那个进程且尚未退出。
 func (m treeMember) alive() bool {
+	if model.IsZombie(m.pid) {
+		return false
+	}
 	if m.createTime == 0 {
 		exists, err := gopsprocess.PidExists(int32(m.pid))
 		return err == nil && exists

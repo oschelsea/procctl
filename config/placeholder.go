@@ -175,9 +175,6 @@ func (r *PlaceholderResolver) findLatestSemanticVersion(directory, prefix, suffi
 
 	versions := make([]semanticVersion, 0)
 	for _, e := range entries {
-		if e.IsDir() != matchDirs {
-			continue
-		}
 		name := e.Name()
 		if len(name) < len(prefix)+len(suffix) {
 			continue
@@ -189,7 +186,7 @@ func (r *PlaceholderResolver) findLatestSemanticVersion(directory, prefix, suffi
 			continue
 		}
 		middle := name[len(prefix) : len(name)-len(suffix)]
-		if v, err := parseSemanticVersion(middle); err == nil {
+		if v, err := parseSemanticVersion(middle); err == nil && entryMatches(directory, e, matchDirs) {
 			versions = append(versions, v)
 		}
 	}
@@ -198,6 +195,16 @@ func (r *PlaceholderResolver) findLatestSemanticVersion(directory, prefix, suffi
 	}
 	sort.Slice(versions, func(i, j int) bool { return versions[i].less(versions[j]) })
 	return versions[len(versions)-1].String()
+}
+
+// entryMatches 判断目录项是否为所要的种类（目录或文件）。符号链接和目录联接按它指向的目标判断：
+// 用链接切换版本很常见，忽略它们会悄悄选中旧版本。目标已不存在的链接两者都不是。
+func entryMatches(directory string, entry os.DirEntry, wantDir bool) bool {
+	if entry.IsDir() || entry.Type().IsRegular() {
+		return entry.IsDir() == wantDir
+	}
+	info, err := os.Stat(filepath.Join(directory, entry.Name()))
+	return err == nil && info.IsDir() == wantDir
 }
 
 // semanticVersion 语义版本号，支持三段式与四段式。

@@ -443,7 +443,7 @@ func (c *Controller) stopAllLocked(ctx context.Context) []ProcessOperationResult
 		level := levels[levelIndex]
 		if ctx.Err() != nil {
 			for _, name := range level {
-				if c.supervisors[name].Snapshot().PID > 0 {
+				if c.needsStop(name) {
 					results = append(results, ProcessOperationResult{Name: name, Err: fmt.Errorf("尚未停止: %w", context.Cause(ctx))})
 				}
 			}
@@ -466,6 +466,21 @@ func (c *Controller) stopAllLocked(ctx context.Context) []ProcessOperationResult
 		}
 	}
 	return results
+}
+
+// needsStop 判断进程是否还有需要停止的东西。没有实例在运行不等于已经停下：
+// 退避中的进程到时间会自行重启，主进程已退出的可能还留着它启动的服务。
+func (c *Controller) needsStop(name string) bool {
+	snapshot := c.supervisors[name].Snapshot()
+	switch snapshot.Phase {
+	case PhaseStarting, PhaseBackoff, PhaseStopping:
+		return true
+	}
+	if snapshot.PID > 0 {
+		return true
+	}
+	record, ok := c.registry.Get(name)
+	return ok && len(record.alivePids()) > 0
 }
 
 func (c *Controller) startDependencyTree(ctx context.Context, name string, visited map[string]bool) error {

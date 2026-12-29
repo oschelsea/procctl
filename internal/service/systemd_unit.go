@@ -2,6 +2,7 @@ package service
 
 import (
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
@@ -81,4 +82,36 @@ func quoteSystemdExecArg(arg string) string {
 	escaped = strings.ReplaceAll(escaped, `"`, `\"`)
 	escaped = escapeSystemdSpecifier(escaped)
 	return `"` + escaped + `"`
+}
+
+// removeSystemdUnit 停止并禁用服务，确认它不再运行后删除 unit 文件，返回进程退出码。
+// systemctl 执行 systemctl 命令并返回其输出。
+func removeSystemdUnit(serviceName, unitPath string, systemctl func(args ...string) ([]byte, error)) int {
+	if out, err := systemctl("disable", "--now", serviceName); err != nil {
+		// 删掉仍在运行的服务的 unit，控制器就成了无人管理的进程，也无法再用 systemctl 停止它。
+		// 已经停下、只是禁用没有完全成功的（unit 文件此前已被删除等），继续清理。
+		if state, _ := systemctl("is-active", serviceName); systemdStateRunning(string(state)) {
+			fmt.Fprintf(os.Stderr, "错误：服务 %s 未能停止，未删除登记: %v\n%s\n", serviceName, err, out)
+			return 1
+		}
+		fmt.Fprintf(os.Stderr, "警告：systemctl disable --now 未完全成功: %v\n%s\n", err, out)
+	}
+	if err := os.Remove(unitPath); err != nil && !os.IsNotExist(err) {
+		fmt.Fprintln(os.Stderr, "错误：删除 systemd unit 失败:", err)
+		return 1
+	}
+	_, _ = systemctl("daemon-reload")
+
+	fmt.Printf("已卸载开机自启服务: %s\n", serviceName)
+	return 0
+}
+
+// systemdStateRunning 判断 systemctl is-active 输出的状态是否表示服务仍在运行。
+// 无法取得状态时（输出是错误信息）按没有运行处理：没有 systemd 的环境中仍要能删除 unit 文件。
+func systemdStateRunning(output string) bool {
+	switch strings.TrimSpace(output) {
+	case "active", "reloading", "refreshing", "activating", "deactivating":
+		return true
+	}
+	return false
 }

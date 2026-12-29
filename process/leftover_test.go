@@ -70,7 +70,8 @@ func TestSupervisorTerminatesLeftoverChildrenBeforeRestart(t *testing.T) {
 	// 第一次运行留下子进程后以退出码 1 结束；重启后的实例正常长驻。
 	spec.Exec.Environment["GO_HELPER_MARKER_FILE"] = filepath.Join(t.TempDir(), "crashed-once")
 
-	s := NewProcessSupervisor(spec, nil, nil, nil)
+	registry := NewPidRegistry(filepath.Join(t.TempDir(), "pids.json"))
+	s := NewProcessSupervisor(spec, nil, nil, registry)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	if err := s.Start(ctx); err != nil {
@@ -82,6 +83,10 @@ func TestSupervisorTerminatesLeftoverChildrenBeforeRestart(t *testing.T) {
 	orphan := readChildPid(t, pidFile)
 	if !waitPidGone(orphan, 3*time.Second) {
 		t.Fatalf("child %d of the crashed instance is still running next to the new instance: %+v", orphan, restarted)
+	}
+	// 登记随之换成新实例：控制器此时崩溃，下次启动要清理的是它，而不是早已终止的旧子进程。
+	if record, ok := registry.Get(spec.Name); !ok || record.Pid != restarted.PID || len(record.Leftovers) != 0 {
+		t.Errorf("registry after the restart = %+v (found=%v), want PID %d", record, ok, restarted.PID)
 	}
 	if err := s.Close(ctx); err != nil {
 		t.Fatal(err)

@@ -238,9 +238,10 @@ func terminateLeftoverTree(ctx context.Context, _ int, members []treeMember, gra
 	}
 }
 
-// killProcessGracefully 在 Windows 上无 SIGTERM 语义，返回 false 走强制关闭。
+// killProcessGracefully 请求单个进程关闭它的窗口，不涉及它的子进程。
+// 返回 false 表示它无法接收该请求（没有窗口的控制台程序），应直接强制终止。
 func killProcessGracefully(pid int) bool {
-	return false
+	return requestClose(taskkill([]int{pid}))
 }
 
 // forceKillProcess 使用 TerminateProcess 强制终止进程。

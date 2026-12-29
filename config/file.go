@@ -180,7 +180,7 @@ func decodeKnownFields(root *yaml.Node, out any) error {
 	checker := unknownFieldChecker{visited: map[nodeWithType]bool{}}
 	checker.check(root, reflect.TypeOf(out).Elem())
 	problems := checker.problems
-	if err := root.Decode(out); err != nil {
+	if err := decodeNode(root, out); err != nil {
 		var typeErr *yaml.TypeError
 		if !errors.As(err, &typeErr) {
 			return err
@@ -191,6 +191,17 @@ func decodeKnownFields(root *yaml.Node, out any) error {
 		return &yaml.TypeError{Errors: problems}
 	}
 	return nil
+}
+
+// decodeNode 等同于 node.Decode，但把 yaml 库内部的 panic 转成错误：<< 合并键的内容不是映射、
+// 又含有以映射为键的条目时它会直接崩溃。配置写错只能报错，不能让控制器带着堆栈退出。
+func decodeNode(node *yaml.Node, out any) (err error) {
+	defer func() {
+		if cause := recover(); cause != nil {
+			err = fmt.Errorf("第 %d 行起的内容不是有效的配置结构: %v", node.Line, cause)
+		}
+	}()
+	return node.Decode(out)
 }
 
 type nodeWithType struct {

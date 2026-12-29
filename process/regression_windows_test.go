@@ -3,52 +3,21 @@
 package process
 
 import (
-	"encoding/json"
 	"os"
-	"os/exec"
 	"reflect"
 	"sort"
-	"strings"
 	"testing"
 	"time"
 )
 
 // 可见控制台模式下，目标进程解析到的参数必须与配置逐字一致：不粘连、不拆分，也不被 cmd 解释。
-// 命令行交给真实的 cmd 执行；与正式命令行的唯一区别是 start 加了 /b，避免测试时弹出窗口。
 func TestVisibleConsoleArgumentsSurviveCmd(t *testing.T) {
 	args := []string{`C:\my data\`, "--port", "8080", `C:\a b\%PATH%\`, `say \"hi\" \\`, `a&b\`, `100%`, `plain\`, "",
 		`a"&echo injected`, `x|y>z<w`, "(p)^!", `"`, `""`, "/b", "tab\there", `中文 参数\`}
 	spec, report := ioSpec(t, "dump", args...)
-	spec.Exec.VisibleConsole = true
-	cmd := exec.Command("cmd")
-	cmd.Dir, cmd.Env = spec.Exec.WorkingDir, mergeEnvironment(spec.Exec.Environment)
-	setupSysProcAttr(cmd, false)
-	configureVisibleConsoleCommandLine(cmd, spec)
-	line := strings.Replace(cmd.SysProcAttr.CmdLine, "start /wait ", "start /b /wait ", 1)
-	if line == cmd.SysProcAttr.CmdLine {
-		t.Fatalf("unexpected command line: %s", line)
-	}
-	cmd.SysProcAttr.CmdLine = line
-	if output, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("%s\n%v\n%s", line, err, output)
-	}
-	data, err := os.ReadFile(report)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var got ioReport
-	if err := json.Unmarshal(data, &got); err != nil {
-		t.Fatal(err)
-	}
-	if !reflect.DeepEqual(got.Args, args) {
-		t.Fatalf("target receives %q\nwant            %q\ncommand line    %s", got.Args, args, line)
-	}
-}
-
-// 批处理的参数由 cmd 拆分，反斜杠没有转义作用，不能加倍。
-func TestVisibleConsoleKeepsBatchArguments(t *testing.T) {
-	if got := quoteVisibleConsoleArg(`C:\my data\`, true); got != `"C:\my data\"` {
-		t.Fatalf("batch argument = %s", got)
+	requireNoError(t, runVisibleConsole(t, spec))
+	if got := readReport(t, report).Args; !reflect.DeepEqual(got, args) {
+		t.Fatalf("target receives %q\nwant            %q", got, args)
 	}
 }
 

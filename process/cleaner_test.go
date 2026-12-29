@@ -256,18 +256,26 @@ func TestCleanupTerminatesInstancesOfDisabledAndRemovedProcesses(t *testing.T) {
 // 旧版本写入的记录没有创建时间，仍按“登记时刻接近 + 命令行一致”校验：
 // 命令行对不上时不清理，对得上时清理。
 func TestCleanupLegacyRecordRequiresMatchingCommand(t *testing.T) {
+	t.Run("with fingerprint", func(t *testing.T) { testLegacyRecord(t, launchFingerprint) })
+	t.Run("without fingerprint", func(t *testing.T) { testLegacyRecord(t, func(config.ProcessSpec) string { return "" }) })
+}
+
+func testLegacyRecord(t *testing.T, fingerprint func(config.ProcessSpec) string) {
 	spec, handle := startLeftover(t, "legacy-record")
-	legacy := PidRecord{Name: spec.Name, Pid: handle.PID, StartedAt: time.Now(), CommandFingerprint: launchFingerprint(spec)}
+	legacy := PidRecord{Name: spec.Name, Pid: handle.PID, StartedAt: time.Now(), CommandFingerprint: fingerprint(spec)}
 
 	changed := spec.Clone()
 	changed.Exec.Args = []string{"--some-other-argument"}
-	registry := writeRegistryFile(t, legacy)
-	NewProcessCleaner(registry).CleanupSpecs([]config.ProcessSpec{changed})
-	if waitLeftoverExit(handle, 500*time.Millisecond) {
-		t.Fatal("legacy record without creation time must not be trusted when the command does not match")
+	moved := spec.Clone()
+	moved.Exec.Command = filepath.Join(t.TempDir(), "another-program")
+	for name, other := range map[string]config.ProcessSpec{"arguments": changed, "executable": moved} {
+		NewProcessCleaner(writeRegistryFile(t, legacy)).CleanupSpecs([]config.ProcessSpec{other})
+		if waitLeftoverExit(handle, 500*time.Millisecond) {
+			t.Fatalf("%s differ: a legacy record without creation time must not be trusted", name)
+		}
 	}
 
-	registry = writeRegistryFile(t, legacy)
+	registry := writeRegistryFile(t, legacy)
 	NewProcessCleaner(registry).CleanupSpecs([]config.ProcessSpec{spec})
 	if !waitLeftoverExit(handle, 10*time.Second) {
 		t.Skipf("当前环境无法按命令行校验旧格式记录（PID %d 未被清理）", handle.PID)

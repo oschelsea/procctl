@@ -344,6 +344,50 @@ func TestReloadRefusedWhileShuttingDownOrOutOfBudget(t *testing.T) {
 	}
 }
 
+// 停止旧实例就用完了预算：新配置照样生效，没来得及启动的进程要说明原因和补救办法，之后可以单独启动。
+func TestReloadThatRunsOutOfBudgetAfterStopping(t *testing.T) {
+	runner := newFakeRunner()
+	runner.graceful = func(ctx context.Context, _ string) error { <-ctx.Done(); return nil }
+	web := fakeSpec("web")
+	web.Shutdown.Timeout = time.Minute
+	c := fakeController(t, runner, nil, web)
+	requireAllOK(t, c.StartAll(testCtx(t, waitLimit)))
+	changed := web.Clone()
+	changed.DisplayName = "新名称"
+	results, err := c.Reload(testCtx(t, 300*time.Millisecond), []config.ProcessSpec{changed})
+	requireNoError(t, err)
+	if len(results) != 1 || results[0].Started || results[0].Err == nil || !strings.Contains(results[0].Err.Error(), "重载预算已用尽") {
+		t.Fatalf("results = %+v", results)
+	}
+	if got := mustSnapshot(t, c, "web"); got.DisplayName != "新名称" || got.PID > 0 {
+		t.Errorf("state = %+v", got)
+	}
+	requireNoError(t, c.StartProcess(testCtx(t, waitLimit), "web"))
+	if !mustSnapshot(t, c, "web").Ready() {
+		t.Error("the process cannot be started after the interrupted reload")
+	}
+	runner.graceful = nil
+}
+
+// 从配置中删除一个停不掉的进程：它不再受管理，结果必须说明实例可能还在运行。
+func TestReloadReportsRemovedProcessThatMayStillRun(t *testing.T) {
+	runner := newFakeRunner()
+	runner.terminate = func(string) error { return errors.New("拒绝访问") }
+	c := fakeController(t, runner, nil, fakeSpec("stuck"), fakeSpec("keeper"))
+	c.supervisors["stuck"].closeBudget = 200 * time.Millisecond
+	requireAllOK(t, c.StartAll(testCtx(t, waitLimit)))
+	results, err := c.Reload(testCtx(t, 30*time.Second), []config.ProcessSpec{fakeSpec("keeper")})
+	requireNoError(t, err)
+	result := reloadByName(t, results)["stuck"]
+	if result.Action != ReloadRemoved || result.Err == nil || !strings.Contains(result.Err.Error(), "未能确认其实例已退出") {
+		t.Errorf("result = %+v", result)
+	}
+	if _, ok := c.Snapshot("stuck"); ok {
+		t.Error("the removed process is still managed")
+	}
+	runner.exit("stuck", 0)
+}
+
 // 状态查询不经过操作锁；重载替换进程集合时并发的查询不能崩溃，也不能看到残缺的集合。
 func TestReloadIsSafeWithConcurrentSnapshots(t *testing.T) {
 	base := supervisorTestSpec(t, "base", "sleep")

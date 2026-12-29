@@ -99,7 +99,7 @@ type ProcessSupervisor struct {
 	instanceCreateTime int64
 	// leftover 上一实例的主进程退出后仍在运行的进程：下次启动前、或显式停止该进程时终止。
 	leftover *leftoverTree
-	// reaping 停止流程正在等 leftover 退出（见 reapLeftovers）；期间没有实例，阶段保持 STOPPING。
+	// reaping 停止或重启流程正在等 leftover 退出（见 reapLeftovers）；期间没有实例，阶段保持 STOPPING。
 	reaping      bool
 	startedAt    time.Time
 	updatedAt    time.Time
@@ -827,6 +827,19 @@ func (s *ProcessSupervisor) handleExit(event processExitEvent) {
 		s.failWaiters(&s.startWaiters, err)
 		return
 	}
+	if expected && s.leftover != nil && (s.manualRestart || len(s.startWaiters) > 0) {
+		// 重启与停止同等对待旧实例：主进程先退出时，它的子进程可能还在收尾（写盘、释放端口），
+		// 直接启动会把它们立即强制终止。收尾结束后再启动并应答，见 handleLeftoversReaped。
+		s.manualRestart = false
+		s.startWaiters = append(s.startWaiters, s.restartWaiters...)
+		s.restartWaiters = nil
+		s.phase = PhaseStopping
+		s.lastError = ""
+		s.updatedAt = time.Now()
+		s.publish()
+		s.reapLeftovers()
+		return
+	}
 	if s.manualRestart {
 		s.manualRestart = false
 		err := s.beginStart()
@@ -893,7 +906,7 @@ func (s *ProcessSupervisor) recordLeftovers(leaderPID int, expected bool) {
 		"name", s.spec.Name, "displayName", s.spec.DisplayName, "pid", leaderPID, "leftoverPids", pids)
 }
 
-// reapLeftovers 收拾停止时主进程先退出、它启动的进程还在运行的情况：等它们自行收尾，超过 leftoverTreeGrace
+// reapLeftovers 收拾停止或重启时主进程先退出、它启动的进程还在运行的情况：等它们自行收尾，超过 leftoverTreeGrace
 // 仍存活的强制终止，结束后才算停止完成。配置了 shutdown.command 时很常见：命令只让主进程退出。
 // 在工作协程中进行，不占用事件循环；期间登记保留，控制器此时异常退出也能由下次启动时的清理接手。
 func (s *ProcessSupervisor) reapLeftovers() {
@@ -950,7 +963,7 @@ func (s *ProcessSupervisor) handleLeftoversReaped(event leftoversReapedEvent) {
 		s.finishStop(err)
 		return
 	}
-	// 收尾期间又收到了启动或重启。
+	// 旧实例是为重启而停止的，或收尾期间又收到了启动、重启。
 	s.completeWaiters(&s.stopWaiters, err)
 	startErr := s.beginStart()
 	s.completeWaiters(&s.startWaiters, startErr)

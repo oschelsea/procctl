@@ -87,7 +87,8 @@ func (p *NetworkHealthProber) Probe(ctx context.Context, spec config.HealthSpec)
 		return fmt.Errorf("读取 HTTP 健康检查响应失败: %w", err)
 	}
 	parts := strings.Fields(statusLine)
-	if len(parts) < 2 {
+	// 端口上可能是另一种协议的服务，它的应答第二段碰巧是 2xx（如 "QUEUE 250 ready"）时不能判为健康。
+	if len(parts) < 2 || !strings.HasPrefix(parts[0], "HTTP/") {
 		return fmt.Errorf("无效 HTTP 状态行: %q", abbreviate(strings.TrimSpace(statusLine), maxEchoedStatusLineRunes))
 	}
 	code, err := strconv.Atoi(parts[1])

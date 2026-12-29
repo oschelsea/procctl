@@ -155,13 +155,18 @@ func TestNetworkHealthProberRejectsEmptyHostAndOversizedLine(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
+	// 省略主机名时能连上本机端口，但请求缺少有效的 Host：必须因此失败，而不是因为没有服务在监听。
+	_, port, err := net.SplitHostPort(serveProbeOnce(t, func(conn net.Conn) { _, _ = conn.Write([]byte("HTTP/1.0 200 OK\r\n\r\n")) }))
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := prober.Probe(ctx, config.HealthSpec{
 		Type:    config.HealthHTTP,
-		Address: ":8080",
+		Address: ":" + port,
 		Path:    "/health",
-		Timeout: time.Second,
-	}); err == nil {
-		t.Fatal("expected error for empty HTTP host")
+		Timeout: 3 * time.Second,
+	}); err == nil || !strings.Contains(err.Error(), "缺少有效主机名") {
+		t.Fatalf("empty HTTP host = %v", err)
 	}
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")

@@ -391,6 +391,24 @@ func effectiveConfigFile(cliConfig string, explicit bool, status *localrpc.Statu
 	return status.ConfigFile, true
 }
 
+// offlineCleanupConfig 决定控制器未运行时按哪份配置清理遗留进程；第二个返回值表示采用的是上次控制器的配置。
+//
+// 控制器没有正常停下来（崩溃、被强制结束、断电）时，遗留的是它启动的进程，同样应沿用它的配置：
+// 默认配置可能是另一份进程清单，也可能根本不存在，那样一个遗留进程都清理不了。
+// 正常停止的控制器没有留下什么，仅在默认配置不存在时才沿用。
+func offlineCleanupConfig(cliConfig string, explicit bool, dir string) (string, bool) {
+	recorded := app.ReadControllerStatus(dir)
+	if explicit || recorded == nil || !isFile(recorded.ConfigFile) || (recorded.State == "STOPPED" && isFile(cliConfig)) {
+		return cliConfig, false
+	}
+	return effectiveConfigFile(cliConfig, explicit, &localrpc.StatusPayload{ConfigFile: recorded.ConfigFile})
+}
+
+func isFile(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && !info.IsDir()
+}
+
 func sameFilePath(a, b string) bool {
 	if abs, err := filepath.Abs(a); err == nil {
 		a = abs
@@ -449,7 +467,11 @@ func stopController(configFile string, configExplicit bool, dir string, force bo
 	status, responsive, locked := locateController(dir)
 	if !locked {
 		fmt.Println("控制器未运行，清理可能残留的进程...")
-		return runCleanupLocked(configFile, dir)
+		cleanupConfig, recorded := offlineCleanupConfig(configFile, configExplicit, dir)
+		if recorded {
+			fmt.Printf("未指定配置文件，按上次控制器使用的配置清理: %s\n", cleanupConfig)
+		}
+		return runCleanupLocked(cleanupConfig, dir)
 	}
 	if !responsive {
 		stopping := status != nil && status.State == "STOPPING"
@@ -615,7 +637,7 @@ func runCleanupLocked(configFile, dir string) int {
 	defer func() { _ = lock.Unlock() }()
 	cfg, err := app.LoadConfig(configFile)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "错误：加载配置失败，无法清理:", err)
+		fmt.Fprintln(os.Stderr, "错误：加载配置失败，无法清理 "+configFile+":", err)
 		return 1
 	}
 	registry := process.NewPidRegistry(filepath.Join(dir, app.PidRegistryFileName))

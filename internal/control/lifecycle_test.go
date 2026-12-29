@@ -259,6 +259,72 @@ func TestRecoveryAfterControllerIsKilled(t *testing.T) {
 	}
 }
 
+// 用非默认配置启动的控制器被强制结束后，不带参数的 stop 要按它的配置清理：默认配置可能根本不存在，
+// 不能因此报错退出，留下一批无人看管的进程。
+func TestStopAfterCrashUsesConfigOfController(t *testing.T) {
+	p := newProduct(t)
+	defaultConfig := p.config
+	p.config = filepath.Join(filepath.Dir(p.config), "custom.yml")
+	p.write(t, "web")
+	var code int
+	stdout, stderr := captureOutput(t, func() { code = RunStartOperation(p.config, p.dir) })
+	requireOutput(t, "start", code, ExitOK, stdout+stderr)
+	controller, pids := p.pids(t)
+	target, err := os.FindProcess(controller)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := target.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	if !waitGone(controller) {
+		t.Fatalf("controller %d is still running", controller)
+	}
+
+	stdout, stderr = captureOutput(t, func() { code = RunStopOperation(defaultConfig, false, p.dir, false) })
+	requireOutput(t, "stop", code, ExitOK, stdout+stderr, "控制器未运行", "按上次控制器使用的配置清理: "+p.config)
+	if !waitGone(pids["web"]) {
+		t.Fatal("the managed process of the killed controller is still running")
+	}
+}
+
+func TestOfflineCleanupConfig(t *testing.T) {
+	dir := t.TempDir()
+	existing, custom, missing := filepath.Join(dir, "processes.yml"), filepath.Join(dir, "custom.yml"), filepath.Join(dir, "missing.yml")
+	for _, path := range []string{existing, custom} {
+		if err := os.WriteFile(path, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, recorded := offlineCleanupConfig(existing, false, dir); got != existing || recorded {
+		t.Errorf("no controller has ever run: %q, %v", got, recorded)
+	}
+	for name, tc := range map[string]struct {
+		cli      string
+		explicit bool
+		state    string
+		config   string
+		want     string
+	}{
+		"crashed":                                  {cli: existing, state: "RUNNING", config: custom, want: custom},
+		"killed while stopping":                    {cli: existing, state: "STOPPING", config: custom, want: custom},
+		"crashed, no default config":               {cli: missing, state: "RUNNING", config: custom, want: custom},
+		"stopped normally":                         {cli: existing, state: "STOPPED", config: custom, want: existing},
+		"stopped normally, no default config":      {cli: missing, state: "STOPPED", config: custom, want: custom},
+		"config given on the command line":         {cli: existing, explicit: true, state: "RUNNING", config: custom, want: existing},
+		"config of the controller no longer there": {cli: existing, state: "RUNNING", config: missing, want: existing},
+		"config of the controller is a directory":  {cli: existing, state: "RUNNING", config: dir, want: existing},
+		"status without a config":                  {cli: existing, state: "RUNNING", want: existing},
+		"same config":                              {cli: custom, state: "RUNNING", config: custom, want: custom},
+	} {
+		writeStatus(t, dir, app.ControllerStatus{State: tc.state, ConfigFile: tc.config, UpdatedAt: time.Now()})
+		got, recorded := offlineCleanupConfig(tc.cli, tc.explicit, dir)
+		if got != tc.want || recorded != (tc.want != tc.cli) {
+			t.Errorf("%s: %q, %v; want %q", name, got, recorded, tc.want)
+		}
+	}
+}
+
 func TestStartRefusals(t *testing.T) {
 	p := newProduct(t)
 	expect := func(step string, configFile string, fragments ...string) {

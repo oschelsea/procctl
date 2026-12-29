@@ -248,6 +248,9 @@ func visibleConsoleTitle(spec config.ProcessSpec) string {
 	return title
 }
 
+// buildSpecCommand 返回启动命令及其参数，用于启动和计算登记指纹。Windows 可见控制台模式下，
+// 实际执行的命令行由 configureVisibleConsoleCommandLine 另行构造；这里的形式参与指纹计算，不能随意改动，
+// 否则升级后无法识别早期版本登记的实例。
 func buildSpecCommand(spec config.ProcessSpec) []string {
 	command := spec.Exec.Command
 	if spec.Exec.VisibleConsole && runtime.GOOS == "windows" {

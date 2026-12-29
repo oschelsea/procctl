@@ -182,15 +182,7 @@ func RunUninstallOperation(workdir string) int {
 	}
 	unitPath := filepath.Join(systemdUnitDir, serviceName+".service")
 
-	if out, err := exec.Command("systemctl", "disable", "--now", serviceName).CombinedOutput(); err != nil {
-		fmt.Fprintf(os.Stderr, "警告：systemctl disable --now 未完全成功: %v\n%s\n", err, out)
-	}
-	if err := os.Remove(unitPath); err != nil && !os.IsNotExist(err) {
-		fmt.Fprintln(os.Stderr, "错误：删除 systemd unit 失败:", err)
-		return 1
-	}
-	_ = exec.Command("systemctl", "daemon-reload").Run()
-
-	fmt.Printf("已卸载开机自启服务: %s\n", serviceName)
-	return 0
+	return removeSystemdUnit(serviceName, unitPath, func(args ...string) ([]byte, error) {
+		return exec.Command("systemctl", args...).CombinedOutput()
+	})
 }
