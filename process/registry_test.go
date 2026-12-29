@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"testing"
 
@@ -140,5 +141,34 @@ func TestProcessCreateTime(t *testing.T) {
 	}
 	if a, b := newInstanceID(), newInstanceID(); a == b || len(a) != 32 {
 		t.Errorf("instance ids %q, %q", a, b)
+	}
+}
+
+// Survivors 只报告身份确认仍在运行的登记进程：stop 据此判断控制器退出后是否还有遗留。
+func TestRegistrySurvivors(t *testing.T) {
+	_, web := startLeftover(t, "web")
+	_, worker := startLeftover(t, "worker")
+	registry := emptyRegistry(t)
+	registry.Record("web", web.PID)
+	registry.RecordLeftovers("app", []treeMember{newTreeMember(worker.PID)})
+	registry.Record("gone", nonexistentPID)
+	reused := newTreeMember(web.PID)
+	reused.createTime -= 60_000
+	registry.RecordLeftovers("reused", []treeMember{reused})
+	want := []string{fmt.Sprintf("app(PID %d)", worker.PID), fmt.Sprintf("web(PID %d)", web.PID)}
+	// 从文件重新读取，与命令行进程的用法一致。
+	if got := NewPidRegistry(registry.path).Survivors(); !slices.Equal(got, want) {
+		t.Errorf("survivors = %q, want %q", got, want)
+	}
+	forceKillProcess(web.PID)
+	if !waitLeftoverExit(web, waitLimit) {
+		t.Fatal("helper did not exit")
+	}
+	if got := registry.Survivors(); !slices.Equal(got, want[:1]) {
+		t.Errorf("survivors after web exited = %q, want %q", got, want[:1])
+	}
+	var missing *PidRegistry
+	if got := missing.Survivors(); got != nil {
+		t.Errorf("nil registry = %q", got)
 	}
 }

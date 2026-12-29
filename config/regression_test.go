@@ -115,3 +115,32 @@ processes:
 		}
 	}
 }
+
+// 合并键可以一次引入多个锚点（<<: [*a, *b]），其中的字段同样要检查拼写。
+func TestMergeListFieldsAreChecked(t *testing.T) {
+	load := func(second string) (*ControllerConfig, error) {
+		return NewConfigLoader().loadConfigAt(`version: 2
+processes:
+  - name: a
+    exec: {command: dummy}
+    restart: &first {policy: always}
+  - name: b
+    exec: {command: dummy}
+    restart: &second {`+second+`}
+  - name: c
+    exec: {command: dummy}
+    restart:
+      <<: [*first, *second]
+`, t.TempDir())
+	}
+	cfg, err := load("maxAttempts: 3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.Specs[2].Restart; got.Policy != RestartAlways || got.MaxAttempts != 3 {
+		t.Errorf("merged restart = %+v", got)
+	}
+	if _, err := load("maxAttempt: 3"); err == nil || !strings.Contains(err.Error(), "maxAttempt") {
+		t.Errorf("misspelled field in a merged mapping: %v", err)
+	}
+}

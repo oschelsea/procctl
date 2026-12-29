@@ -8,6 +8,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"procctl/internal/rollfile"
 )
 
 // sizeRollingWriter 按文件大小滚动的日志写入器。
@@ -125,28 +127,7 @@ func (w *sizeRollingWriter) rollover() error {
 	}
 	w.file = nil
 
-	// 删除最旧的归档文件
-	oldest := filepath.Join(w.dir, fmt.Sprintf("%s.%d.log", w.baseName, w.maxFiles))
-	if _, err := os.Stat(oldest); err == nil {
-		if err := os.Remove(oldest); err != nil {
-			return err
-		}
-	}
-
-	// 依次后移归档文件：.maxFiles-1 -> .maxFiles, ..., .1 -> .2
-	for i := w.maxFiles - 1; i >= 1; i-- {
-		src := filepath.Join(w.dir, fmt.Sprintf("%s.%d.log", w.baseName, i))
-		dst := filepath.Join(w.dir, fmt.Sprintf("%s.%d.log", w.baseName, i+1))
-		if _, err := os.Stat(src); err == nil {
-			if err := os.Rename(src, dst); err != nil {
-				return err
-			}
-		}
-	}
-
-	// 当前文件变为 .1
-	active := filepath.Join(w.dir, w.baseName+".log")
-	if err := os.Rename(active, filepath.Join(w.dir, w.baseName+".1.log")); err != nil {
+	if err := rollfile.Rotate(filepath.Join(w.dir, w.baseName+".log"), w.maxFiles); err != nil {
 		return err
 	}
 	return w.open()

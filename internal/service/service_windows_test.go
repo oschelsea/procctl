@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc/mgr"
 )
 
@@ -75,5 +76,23 @@ func TestServiceRecoveryActionsAlwaysRestart(t *testing.T) {
 	}
 	if serviceFailureResetPeriod < actions[len(actions)-1].Delay {
 		t.Fatalf("failure count would reset (%s) before the last retry delay (%s) elapses", serviceFailureResetPeriod, previous)
+	}
+}
+
+// 安装与卸载据此判断服务名是否已被占用：只有确实不存在才能当作可用，无权查看不能当成不存在。
+func TestRegisteredOwnerDistinguishesMissingFromInaccessible(t *testing.T) {
+	handle, err := windows.OpenSCManager(nil, nil, windows.SC_MANAGER_CONNECT)
+	if err != nil {
+		t.Skip("当前环境无权连接服务管理器")
+	}
+	m := &mgr.Mgr{Handle: handle}
+	defer m.Disconnect()
+	owner := registeredOwner(m)
+	if dir, exists, err := owner("procctl-no-such-service-for-test"); dir != "" || exists || err != nil {
+		t.Errorf("missing service = %q, %v, %v", dir, exists, err)
+	}
+	// 非管理员打不开系统服务，得到错误；管理员能读到它的命令行，其中没有产品目录。
+	if dir, exists, err := owner("EventLog"); dir != "" || (!exists && err == nil) {
+		t.Errorf("system service = %q, %v, %v", dir, exists, err)
 	}
 }

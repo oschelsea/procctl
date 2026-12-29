@@ -203,3 +203,28 @@ func TestSemanticVersionOrdering(t *testing.T) {
 		}
 	}
 }
+
+// 没有找到匹配文件的配置能被识别出来，重载据此避免用它替换正在运行的实例。
+func TestUnresolvedLatestVersionIsReported(t *testing.T) {
+	const version = "${LATEST_SEMANTIC_VERSION}"
+	base := t.TempDir()
+	touch(t, base, "app-1.0.0.jar")
+	for name, tc := range map[string]struct{ body, want string }{
+		"no placeholder": {minimalExec, ""},
+		"resolved":       {"    exec: {command: java, args: ['app-" + version + ".jar']}\n", ""},
+		"command":        {"    exec: {command: 'run-" + version + ".exe'}\n", "run-" + version + ".exe"},
+		"args":           {"    exec: {command: java, args: [-jar, 'lib-" + version + ".jar']}\n", "lib-" + version + ".jar"},
+		"working directory": {
+			"    exec: {command: java, workingDirectory: 'release-" + version + "'}\n", "release-" + version},
+		"environment": {
+			"    exec: {command: java, environment: {A: plain, B: 'env-" + version + ".cfg'}}\n", "env-" + version + ".cfg"},
+		"shutdown command": {minimalExec + "    shutdown: {command: 'stop-" + version + ".exe'}\n", "stop-" + version + ".exe"},
+		"shutdown args":    {minimalExec + "    shutdown: {command: stop, args: ['x-" + version + ".jar']}\n", "x-" + version + ".jar"},
+		"output":           {minimalExec + "    output: {stdoutFile: 'out-" + version + ".log'}\n", "out-" + version + ".log"},
+	} {
+		got := mustLoadProcess(t, base, tc.body).UnresolvedLatestVersion()
+		if (tc.want == "") != (got == "") || !strings.HasSuffix(got, tc.want) {
+			t.Errorf("%s: unresolved = %q, want it to end with %q", name, got, tc.want)
+		}
+	}
+}

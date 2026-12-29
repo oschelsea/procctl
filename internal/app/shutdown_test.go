@@ -2,12 +2,14 @@ package app
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
 	"procctl/config"
+	"procctl/internal/localrpc"
 	"procctl/process"
 )
 
@@ -120,5 +122,53 @@ func TestRequestShutdownCancelsStartupOrchestration(t *testing.T) {
 	}
 	if snapshot, _ := controller.Snapshot(spec.Name); snapshot.Phase != process.PhaseStopped || snapshot.PID > 0 {
 		t.Fatalf("process was not stopped by shutdown: %+v", snapshot)
+	}
+}
+
+// 关闭一开始就会停止 RPC，外部命令只能从状态文件得知控制器正在关闭；不能等到下一次定时写入才更新。
+func TestShutdownPublishesStoppingStateImmediately(t *testing.T) {
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	configPath := filepath.Join(t.TempDir(), "processes.yml")
+	// 关闭命令与受管进程一样长驻不退，停止要用满 shutdown.timeout。
+	writeFile(t, configPath, fmt.Sprintf(`version: 2
+processes:
+  - name: slow
+    exec: {command: '%[1]s', args: ['-test.run=TestStartupHelperProcess'], environment: {GO_APP_STARTUP_HELPER: '1'}}
+    restart: {policy: never}
+    health: {type: disabled}
+    shutdown: {command: '%[1]s', args: ['-test.run=TestStartupHelperProcess'], timeout: 1500ms}
+`, executable))
+	rt, err := NewControllerRuntime(configPath, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(rt.DoShutdown)
+	if err := rt.StartRPC(dir); err != nil {
+		t.Fatal(err)
+	}
+	rt.StartProcesses()
+	done := make(chan struct{})
+	go func() { defer close(done); rt.DoShutdown() }()
+	for {
+		// RPC 一旦不可用，状态文件必须已经是 STOPPING（或已经关闭完毕）。
+		if _, err := callRPC(t, dir, localrpc.Request{Method: "ping"}); err != nil {
+			break
+		}
+	}
+	select {
+	case <-done:
+		t.Fatal("shutdown finished before the state could be observed")
+	default:
+	}
+	if status := ReadControllerStatus(dir); status == nil || status.State != "STOPPING" || status.ControllerPid != os.Getpid() {
+		t.Errorf("status while stopping = %+v", status)
+	}
+	<-done
+	if status := ReadControllerStatus(dir); status == nil || status.State != "STOPPED" {
+		t.Errorf("final status = %+v", status)
 	}
 }

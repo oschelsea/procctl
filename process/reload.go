@@ -2,8 +2,11 @@ package process
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
+	"slices"
 	"sort"
 	"sync"
 
@@ -45,7 +48,8 @@ type ReloadResult struct {
 // 停止按旧依赖图的逆序进行，启动按新依赖图的顺序进行并等待就绪；需要启动的进程所依赖的进程
 // 若没有在运行，会像 StartProcess 一样被一并拉起。依赖某个变更进程的其他进程不会被连带重启。
 //
-// 新配置整体校验不通过时返回错误，不做任何变更。校验通过后配置一定会生效：
+// 新配置整体校验不通过，或会用版本占位符没有解析成功的配置替换正在运行的实例时，返回错误，不做任何变更。
+// 除此之外配置一定会生效：
 // 之后的失败（旧实例停不掉、新实例未就绪等）体现在各进程的结果里。
 func (c *Controller) Reload(ctx context.Context, specs []config.ProcessSpec) ([]ReloadResult, error) {
 	if len(specs) == 0 {
@@ -117,6 +121,16 @@ func (c *Controller) Reload(ctx context.Context, specs []config.ProcessSpec) ([]
 			targets[name] = wasUp[name] || newlyAutoStarted
 		}
 	}
+	// 版本占位符找不到匹配的文件（例如旧版本已删、新版本尚未放好）时，新实例多半起不来。
+	// 不能为它停掉正在运行的旧实例；拒绝整个重载，与配置校验不通过一样不做任何变更。
+	for _, name := range slices.Sorted(maps.Keys(targets)) {
+		if !targets[name] || !hadInstance[name] || c.specs[name].UnresolvedLatestVersion() != "" {
+			continue
+		}
+		if text := next[name].UnresolvedLatestVersion(); text != "" {
+			return nil, fmt.Errorf("进程 %s 的配置 %q 没有找到匹配的版本，拒绝用它替换正在运行的实例", name, text)
+		}
+	}
 	slog.Info("开始重载配置",
 		"added", namesWithAction(actions, ReloadAdded),
 		"changed", namesWithAction(actions, ReloadChanged),
@@ -127,7 +141,11 @@ func (c *Controller) Reload(ctx context.Context, specs []config.ProcessSpec) ([]
 	for name := range retiring {
 		removed[name] = actions[name] == ReloadRemoved
 	}
-	inherited, retireErrs := c.retireLocked(ctx, retiring, removed)
+	// 停止旧实例只受预算约束，不随调用方取消：procctl stop 会取消进行中的 RPC 请求，
+	// 若取消传到这里，正在优雅退出的旧实例会被当作"停不下来"而立即强制终止。
+	retireCtx, cancelRetire := withoutCancel(ctx)
+	inherited, retireErrs := c.retireLocked(retireCtx, retiring, removed)
+	cancelRetire()
 
 	created := make(map[string]*ProcessSupervisor, len(next))
 	for name, action := range actions {
@@ -171,15 +189,17 @@ func (c *Controller) Reload(ctx context.Context, specs []config.ProcessSpec) ([]
 	startOK := map[string]bool{}
 	startErrs := map[string]error{}
 	if len(selected) > 0 {
-		if err := ctx.Err(); err != nil {
-			// 预算在停止阶段就用完了：不带着已取消的上下文去启动，结果里说清楚由谁来启动。
+		startCtx, done := c.startContext(ctx)
+		defer done()
+		if abortErr := reloadStartAborted(startCtx); abortErr != nil {
+			// 停止阶段结束时已不能再启动：不带着已取消的上下文去启动，结果里说清楚原因。
 			for name := range selected {
 				if _, isBlocked := blocked[name]; !isBlocked {
-					startErrs[name] = fmt.Errorf("重载预算已用尽，进程未启动（可用 start 单独启动）: %w", err)
+					startErrs[name] = abortErr
 				}
 			}
 		} else {
-			for _, result := range c.startSelectedLocked(ctx, selected, blocked) {
+			for _, result := range c.startSelectedLocked(startCtx, selected, blocked) {
 				if result.Err != nil {
 					startErrs[result.Name] = result.Err
 				} else {
@@ -213,6 +233,27 @@ func (c *Controller) Reload(ctx context.Context, specs []config.ProcessSpec) ([]
 	sort.Slice(results, func(i, j int) bool { return results[i].Name < results[j].Name })
 	slog.Info("配置重载完成", "processes", len(next), "failed", failed)
 	return results, nil
+}
+
+// withoutCancel 返回不随 ctx 取消、但保留其截止时间的上下文。
+func withoutCancel(ctx context.Context) (context.Context, context.CancelFunc) {
+	detached := context.WithoutCancel(ctx)
+	if deadline, ok := ctx.Deadline(); ok {
+		return context.WithDeadline(detached, deadline)
+	}
+	return context.WithCancel(detached)
+}
+
+// reloadStartAborted 返回重载不能进入启动阶段的原因；可以启动时返回 nil。
+func reloadStartAborted(ctx context.Context) error {
+	switch cause := context.Cause(ctx); {
+	case cause == nil:
+		return nil
+	case errors.Is(cause, context.DeadlineExceeded):
+		return fmt.Errorf("重载预算已用尽，进程未启动（可用 start 单独启动）: %w", cause)
+	default:
+		return fmt.Errorf("重载已中止，进程未启动: %w", cause)
+	}
 }
 
 // retireLocked 让 retiring 中的进程退役（停止实例并关闭 supervisor），按当前依赖图的逆序分层并行。

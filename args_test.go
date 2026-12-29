@@ -29,6 +29,8 @@ func TestParseArgsFlags(t *testing.T) {
 	}
 	for _, args := range [][]string{
 		{"--config"}, {"--workdir"}, {"start", "--config"}, {"--config", "a.yml", "--config", "b.yml"}, {"a.yml", "--config=b.yml"},
+		// 空值通常来自脚本中未设置的变量：不能当作没写，去操作当前目录的产品或默认配置。
+		{"uninstall", "--workdir", ""}, {"install", "--workdir="}, {"stop", "--config", ""}, {"start", "--config="}, {"start", ""},
 		{"--config=a.yml", "--config=b.yml"}, {"-x"}, {"--Daemon"}, {"start", "start"}, {"status", "a.yml", "extra"},
 	} {
 		if opts, err := parseArgs(args); err == nil {
@@ -75,6 +77,9 @@ func TestUsageMentionsEveryOperation(t *testing.T) {
 		if !strings.Contains(text, "procctl "+operation) {
 			t.Errorf("usage does not mention %q", operation)
 		}
+	}
+	if !strings.Contains(text, "procctl stop [config.yml] [--force]") || !strings.Contains(text, "procctl restart [config.yml] [--force]") {
+		t.Errorf("usage should show that stop and restart accept --force:\n%s", text)
 	}
 	if !strings.Contains(text, "--daemon") || !strings.Contains(text, "--force") || !strings.Contains(text, version) {
 		t.Errorf("usage lacks flags or version:\n%s", text)

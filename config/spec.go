@@ -137,6 +137,23 @@ func (p ProcessSpec) Equal(other ProcessSpec) bool {
 	return reflect.DeepEqual(p, other)
 }
 
+// UnresolvedLatestVersion 返回仍含有 ${LATEST_SEMANTIC_VERSION} 原文的一项配置；全部已解析时返回空串。
+// 加载时找不到匹配的文件会保留原文（见 ConfigLoader.resolveLatestIn），指向的是并不存在的路径。
+func (p ProcessSpec) UnresolvedLatestVersion() string {
+	values := []string{p.Exec.Command, p.Exec.WorkingDir, p.Shutdown.Command, p.Output.StdoutFile, p.Output.StderrFile}
+	values = append(values, p.Exec.Args...)
+	values = append(values, p.Shutdown.Args...)
+	for _, key := range slices.Sorted(maps.Keys(p.Exec.Environment)) {
+		values = append(values, p.Exec.Environment[key])
+	}
+	for _, value := range values {
+		if strings.Contains(value, "${"+LatestSemanticVersion) {
+			return value
+		}
+	}
+	return ""
+}
+
 func cloneStringsMap(input map[string]string) map[string]string {
 	if input == nil {
 		return nil

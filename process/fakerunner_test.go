@@ -21,6 +21,8 @@ type fakeRunner struct {
 	startErr  func(name string, generation uint64) error
 	onStart   func(name string, generation uint64) (exitCode int, exitNow bool)
 	terminate func(name string) error
+	// graceful 在 terminate 之前执行，代表优雅停止的过程；ctx 被取消即优雅停止被中断、改为强制终止。
+	graceful func(ctx context.Context, name string) error
 }
 
 type fakeInstance struct {
@@ -70,8 +72,13 @@ func (r *fakeRunner) Start(spec config.ProcessSpec, generation uint64) (*Process
 	return handle, nil
 }
 
-func (r *fakeRunner) Terminate(_ context.Context, spec config.ProcessSpec, _ *ProcessHandle) error {
+func (r *fakeRunner) Terminate(ctx context.Context, spec config.ProcessSpec, _ *ProcessHandle) error {
 	r.record("stop %s", spec.Name)
+	if r.graceful != nil {
+		if err := r.graceful(ctx, spec.Name); err != nil {
+			return err
+		}
+	}
 	if r.terminate != nil {
 		if err := r.terminate(spec.Name); err != nil {
 			return err

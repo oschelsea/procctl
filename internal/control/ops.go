@@ -153,6 +153,10 @@ func RunStartOperation(configFile, dir string) int {
 		fmt.Fprintln(os.Stderr, message)
 		return ExitError
 	}
+	if status := unresponsiveControllerStatus(dir); status != nil && status.State == "STOPPING" && instanceLocked(dir) {
+		fmt.Fprintf(os.Stderr, "错误：控制器（PID %d）正在关闭，请等它退出后再启动\n", status.ControllerPID)
+		return ExitError
+	}
 	if err := validateConfigFile(configFile); err != nil {
 		fmt.Fprintf(os.Stderr, "错误：配置文件 %s 无效，未启动控制器: %v\n", configFile, err)
 		return ExitError
@@ -324,7 +328,7 @@ func instanceLocked(dir string) bool {
 	return err == nil && !locked
 }
 
-// unresponsiveControllerStatus 在控制器持有实例锁却不应答 RPC 时（失去响应，或是不提供 RPC 的前台交互模式），
+// unresponsiveControllerStatus 在控制器持有实例锁却不应答 RPC 时（正在关闭、失去响应，或是不提供 RPC 的前台交互模式），
 // 从它写下的 status.json 得到 PID 与配置文件；无法确认时返回 nil。
 func unresponsiveControllerStatus(dir string) *localrpc.StatusPayload {
 	recorded := app.ReadControllerStatus(dir)
@@ -378,11 +382,21 @@ func RunStopOperation(configFile string, configExplicit bool, dir string, force 
 		return runCleanupLocked(configFile, dir)
 	}
 	if status == nil {
-		if !force {
+		status = unresponsiveControllerStatus(dir)
+		stopping := status != nil && status.State == "STOPPING"
+		switch {
+		case !force && !stopping:
 			fmt.Fprintln(os.Stderr, "错误：控制器仍在运行，但没有响应本机 RPC（前台交互模式不提供 RPC，请在它的终端中退出）；可使用 --force 强制终止")
 			return ExitError
-		}
-		if status = unresponsiveControllerStatus(dir); status == nil {
+		case !force:
+			// 另一次 stop 或终止信号已经触发关闭，RPC 随关闭流程停止服务：等它做完，而不是报告失去响应。
+			fmt.Printf("控制器（PID %d）正在关闭，等待它退出...\n", status.ControllerPID)
+			if !waitControllerExit(status.ControllerPID) {
+				fmt.Fprintln(os.Stderr, "错误：等待控制器退出超时，可使用 --force")
+				return ExitError
+			}
+			return finishStop(status, configFile, configExplicit, dir)
+		case status == nil:
 			fmt.Fprintln(os.Stderr, "错误：控制器仍在运行且没有响应本机 RPC，但无法从状态文件确认它的 PID，拒绝强制终止")
 			return ExitError
 		}
@@ -392,6 +406,11 @@ func RunStopOperation(configFile string, configExplicit bool, dir string, force 
 	pid := status.ControllerPID
 	response, err := rpcCall(dir, "shutdown", "", 5*time.Second)
 	shutdownRequested := err == nil && response.OK
+	if err != nil {
+		// 查询状态之后控制器恰好开始关闭并停止了 RPC：关闭已在进行，同样等它做完。
+		recorded := unresponsiveControllerStatus(dir)
+		shutdownRequested = recorded != nil && recorded.ControllerPID == pid && recorded.State == "STOPPING"
+	}
 	if !shutdownRequested {
 		if !force {
 			if err != nil {
@@ -403,13 +422,8 @@ func RunStopOperation(configFile string, configExplicit bool, dir string, force 
 		}
 		fmt.Fprintln(os.Stderr, "关闭请求失败，改为强制终止")
 	} else {
-		deadline := time.Now().Add(stopWaitTimeout)
-		for time.Now().Before(deadline) {
-			if !model.IsPidAlive(pid) {
-				fmt.Println("控制器及受管进程已停止")
-				return 0
-			}
-			time.Sleep(500 * time.Millisecond)
+		if waitControllerExit(pid) {
+			return finishStop(status, configFile, configExplicit, dir)
 		}
 		if !force {
 			fmt.Fprintln(os.Stderr, "错误：等待控制器退出超时，可使用 --force")
@@ -417,6 +431,29 @@ func RunStopOperation(configFile string, configExplicit bool, dir string, force 
 		}
 	}
 	return killController(status, configFile, configExplicit, dir)
+}
+
+// waitControllerExit 等待正在关闭的控制器退出，超过 stopWaitTimeout 返回 false。
+func waitControllerExit(pid int) bool {
+	for deadline := time.Now().Add(stopWaitTimeout); time.Now().Before(deadline); time.Sleep(200 * time.Millisecond) {
+		if !model.IsPidAlive(pid) {
+			return true
+		}
+	}
+	return false
+}
+
+// finishStop 在控制器退出后核对受管进程是否都已退出：控制器可能在关闭途中被强制结束，也可能有进程没能停下来。
+// 登记仍在 PID 注册表中的继续清理，不能只凭控制器已退出就报告成功。
+func finishStop(status *localrpc.StatusPayload, configFile string, configExplicit bool, dir string) int {
+	survivors := process.NewPidRegistry(filepath.Join(dir, app.PidRegistryFileName)).Survivors()
+	if len(survivors) == 0 {
+		fmt.Println("控制器及受管进程已停止")
+		return ExitOK
+	}
+	fmt.Fprintf(os.Stderr, "控制器已退出，但仍有受管进程在运行，继续清理: %s\n", strings.Join(survivors, ", "))
+	cleanupConfig, _ := effectiveConfigFile(configFile, configExplicit, status)
+	return runCleanupLocked(cleanupConfig, dir)
 }
 
 // killController 确认身份后强制终止控制器，再按它实际加载的配置清理受管进程。
@@ -465,8 +502,11 @@ func RunRestartOperation(configFile string, configExplicit bool, dir string, for
 	}
 	// 同样必须在停止之前确定：控制器退出后就无从得知它用的是哪份配置。
 	status := runningControllerStatus(dir)
-	if status == nil && force && instanceLocked(dir) {
-		status = unresponsiveControllerStatus(dir)
+	if status == nil {
+		// 先看状态文件再探测实例锁：探测会创建锁文件，没有控制器在运行时不应留下任何痕迹。
+		if recorded := unresponsiveControllerStatus(dir); recorded != nil && instanceLocked(dir) {
+			status = recorded
+		}
 	}
 	effective, fromController := effectiveConfigFile(configFile, configExplicit, status)
 	if fromController {
@@ -498,7 +538,11 @@ func runCleanupLocked(configFile, dir string) int {
 	}
 	registry := process.NewPidRegistry(filepath.Join(dir, app.PidRegistryFileName))
 	process.NewProcessCleaner(registry).CleanupSpecs(cfg.Specs)
-	return 0
+	if survivors := registry.Survivors(); len(survivors) > 0 {
+		fmt.Fprintf(os.Stderr, "错误：以下受管进程未能终止: %s\n", strings.Join(survivors, ", "))
+		return ExitError
+	}
+	return ExitOK
 }
 
 func sameExecutable(pid int) bool {

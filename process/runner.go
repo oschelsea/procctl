@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"procctl/config"
+	"procctl/internal/rollfile"
 )
 
 type ProcessExit struct {
@@ -368,13 +369,6 @@ func configureSpecOutput(cmd *exec.Cmd, output config.OutputSpec, visibleConsole
 	return closers
 }
 
-// outputArchiveName 返回输出文件第 index 个归档的路径：序号插在扩展名之前
-// （stdout.log → stdout.1.log），与控制器自身日志的归档命名一致。
-func outputArchiveName(path string, index int) string {
-	ext := filepath.Ext(path)
-	return fmt.Sprintf("%s.%d%s", strings.TrimSuffix(path, ext), index, ext)
-}
-
 // rotateOutputFile 在实例启动前归档已达到 maxSize 的输出文件：当前文件成为第 1 个归档，
 // 已有归档依次后移，超出 maxBackups 的删除。maxSize 为 0 表示不归档。
 //
@@ -394,32 +388,10 @@ func rotateOutputFile(path string, maxSize int64, maxBackups int) error {
 	if info.IsDir() || info.Size() < maxSize {
 		return nil
 	}
-	if maxBackups < 1 {
-		maxBackups = 1
-	}
-	// 删除最旧的归档，以及此前 maxBackups 更大时留下的多余归档。
-	for index := maxBackups; ; index++ {
-		if err := os.Remove(outputArchiveName(path, index)); err != nil {
-			if os.IsNotExist(err) {
-				break
-			}
-			return err
-		}
-	}
-	for index := maxBackups - 1; index >= 1; index-- {
-		source := outputArchiveName(path, index)
-		if _, err := os.Stat(source); err != nil {
-			continue
-		}
-		if err := os.Rename(source, outputArchiveName(path, index+1)); err != nil {
-			return err
-		}
-	}
-	archive := outputArchiveName(path, 1)
-	if err := os.Rename(path, archive); err != nil {
+	if err := rollfile.Rotate(path, maxBackups); err != nil {
 		return err
 	}
-	slog.Info("输出文件已归档", "path", path, "size", info.Size(), "archive", archive)
+	slog.Info("输出文件已归档", "path", path, "size", info.Size(), "archive", rollfile.ArchiveName(path, 1))
 	return nil
 }
 

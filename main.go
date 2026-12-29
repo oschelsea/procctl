@@ -51,13 +51,13 @@ func parseArgs(args []string) (*options, error) {
 			opts.version = true
 		case "--workdir":
 			i++
-			if i >= len(args) {
+			if i >= len(args) || args[i] == "" {
 				return nil, fmt.Errorf("--workdir 需要一个路径参数")
 			}
 			opts.workdir = args[i]
 		case "--config":
 			i++
-			if i >= len(args) {
+			if i >= len(args) || args[i] == "" {
 				return nil, fmt.Errorf("--config 需要一个配置文件参数")
 			}
 			if opts.configExplicit {
@@ -101,6 +101,9 @@ func parseArgs(args []string) (*options, error) {
 			}
 			if strings.HasPrefix(arg, "-") {
 				return nil, fmt.Errorf("未知参数: %s", arg)
+			}
+			if arg == "" {
+				return nil, fmt.Errorf("配置文件路径不能为空")
 			}
 			if opts.configExplicit {
 				return nil, fmt.Errorf("多余的位置参数: %s", arg)
@@ -247,7 +250,7 @@ func printUsage() {
 	fmt.Println("  procctl [config.yml] --daemon       前台守护进程模式运行（start 底层同款，输出保留在终端）")
 	fmt.Println("  procctl start [config.yml]          后台启动控制器并等待就绪（推荐）")
 	fmt.Println("  procctl stop [config.yml] [--force] 优雅停止控制器及所有受管进程")
-	fmt.Println("  procctl restart [config.yml]        重启控制器")
+	fmt.Println("  procctl restart [config.yml] [--force] 重启控制器")
 	fmt.Println("  procctl reload                      重新读取配置，只处理新增/删除/有变化的进程，其余保持运行")
 	fmt.Println("  procctl status                      查看控制器与进程状态")
 	fmt.Println("  procctl ctl status [进程名]         查看受管进程状态（控制器须在运行）")

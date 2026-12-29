@@ -701,7 +701,7 @@ func (s *ProcessSupervisor) handleTerminateResult(event terminateResultEvent) {
 	s.cancelTerminate()
 	s.terminateRun = false
 	s.manualRestart = false
-	s.autoRestart = false
+	// autoRestart 保留：健康检查触发的重启没能终止实例，它之后若自行退出，仍要接着完成这次重启。
 	s.phase = PhaseStopFailed
 	s.lastError = event.err.Error()
 	s.updatedAt = time.Now()
@@ -719,7 +719,7 @@ func (s *ProcessSupervisor) handleTerminateTimeout(event terminateTimeoutEvent) 
 	s.cancelTerminate()
 	s.terminateRun = false
 	s.manualRestart = false
-	s.autoRestart = false
+	// autoRestart 保留：健康检查触发的重启没能终止实例，它之后若自行退出，仍要接着完成这次重启。
 	s.phase = PhaseStopFailed
 	s.lastError = err.Error()
 	s.updatedAt = time.Now()

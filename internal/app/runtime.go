@@ -194,6 +194,8 @@ func (rt *ControllerRuntime) DoShutdown() {
 		}
 		close(rt.reportStopCh)
 		rt.sw.SetState("STOPPING")
+		// 接下来 RPC 就会停止服务，外部命令只能从状态文件得知控制器正在关闭（而不是失去响应），必须先写出。
+		rt.sw.WriteNow()
 		ctx, cancel := context.WithTimeout(context.Background(), ShutdownBudget)
 		defer cancel()
 		// RPC 停止使用独立短超时：活跃 RPC 请求（如 start 等待依赖就绪）可能

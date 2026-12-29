@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -30,6 +31,49 @@ func pipePath(dataDir string) (string, error) {
 	}
 	sum := sha256.Sum256([]byte(strings.ToLower(filepath.Clean(abs))))
 	return fmt.Sprintf(`\\.\pipe\procctl-%x`, sum[:8]), nil
+}
+
+// overlappedOp 是一次重叠 I/O 交给内核的状态。
+//
+// 请求返回 ERROR_IO_PENDING 后，内核会在完成时才回写这块内存。它不能放在 goroutine 栈上：
+// 等待期间栈可能因增长或收缩被整体搬走，内核仍写向原地址，读到的结果是错的，还会破坏已挪作他用的内存。
+// windows 包的封装把指针转成 uintptr 传参，编译器看不出它需要逃逸，因此用 runtime.Pinner 固定：
+// 对象随之分配在堆上，并在 release 之前既不移动也不回收。
+type overlappedOp struct {
+	ov          windows.Overlapped
+	transferred uint32
+	pinner      runtime.Pinner
+}
+
+// newOverlappedOp 创建一次重叠 I/O 的状态；buffer 是内核要读写的缓冲区，可以为空。
+// 必须在 I/O 完成（或取消并等到取消完成）之后才能调用 release。
+func newOverlappedOp(buffer []byte) (*overlappedOp, error) {
+	event, err := windows.CreateEvent(nil, 1, 0, nil)
+	if err != nil {
+		return nil, err
+	}
+	op := &overlappedOp{ov: windows.Overlapped{HEvent: event}}
+	op.pinner.Pin(op)
+	if len(buffer) > 0 {
+		op.pinner.Pin(&buffer[0])
+	}
+	return op, nil
+}
+
+func (op *overlappedOp) release() {
+	_ = windows.CloseHandle(op.ov.HEvent)
+	op.pinner.Unpin()
+}
+
+// result 取出已完成的 I/O 的结果；wait 为 true 时先等它完成。
+func (op *overlappedOp) result(handle windows.Handle, wait bool) error {
+	return windows.GetOverlappedResult(handle, &op.ov, &op.transferred, wait)
+}
+
+// cancel 取消 I/O 并等到内核不再使用这块内存，返回取消生效前 I/O 的最终结果。
+func (op *overlappedOp) cancel(handle windows.Handle) error {
+	_ = windows.CancelIoEx(handle, &op.ov)
+	return op.result(handle, true)
 }
 
 type pipeListener struct {
@@ -117,37 +161,31 @@ func (l *pipeListener) Accept() (net.Conn, error) {
 		}
 	}
 
-	ev, err := windows.CreateEvent(nil, 1, 0, nil)
+	op, err := newOverlappedOp(nil)
 	if err != nil {
 		_ = windows.CloseHandle(handle)
 		return nil, err
 	}
-	defer func() { _ = windows.CloseHandle(ev) }()
+	defer op.release()
 
-	ov := windows.Overlapped{HEvent: ev}
-	err = windows.ConnectNamedPipe(handle, &ov)
+	err = windows.ConnectNamedPipe(handle, &op.ov)
 	switch err {
 	case nil, windows.ERROR_PIPE_CONNECTED:
 		// 已经完成连接
 	case windows.ERROR_IO_PENDING:
-		res, waitErr := windows.WaitForMultipleObjects([]windows.Handle{ev, l.closeEvent}, false, windows.INFINITE)
+		res, waitErr := windows.WaitForMultipleObjects([]windows.Handle{op.ov.HEvent, l.closeEvent}, false, windows.INFINITE)
 		switch res {
 		case windows.WAIT_OBJECT_0:
-			var transferred uint32
-			if getErr := windows.GetOverlappedResult(handle, &ov, &transferred, false); getErr != nil && getErr != windows.ERROR_PIPE_CONNECTED {
+			if getErr := op.result(handle, false); getErr != nil && getErr != windows.ERROR_PIPE_CONNECTED {
 				_ = windows.CloseHandle(handle)
 				return nil, getErr
 			}
 		case windows.WAIT_OBJECT_0 + 1:
-			_ = windows.CancelIoEx(handle, &ov)
-			var transferred uint32
-			_ = windows.GetOverlappedResult(handle, &ov, &transferred, true)
+			_ = op.cancel(handle)
 			_ = windows.CloseHandle(handle)
 			return nil, net.ErrClosed
 		default:
-			_ = windows.CancelIoEx(handle, &ov)
-			var transferred uint32
-			_ = windows.GetOverlappedResult(handle, &ov, &transferred, true)
+			_ = op.cancel(handle)
 			_ = windows.CloseHandle(handle)
 			if waitErr != nil {
 				return nil, waitErr
@@ -299,21 +337,19 @@ func (c *pipeConn) doOverlappedIO(p []byte, isRead bool) (int, error) {
 	c.mu.Unlock()
 	defer c.ioWg.Done()
 
-	ev, err := windows.CreateEvent(nil, 1, 0, nil)
+	op, err := newOverlappedOp(p)
 	if err != nil {
 		return 0, err
 	}
-	defer func() { _ = windows.CloseHandle(ev) }()
+	defer op.release()
 
-	var transferred uint32
-	ov := windows.Overlapped{HEvent: ev}
 	if isRead {
-		err = windows.ReadFile(c.handle, p, &transferred, &ov)
+		err = windows.ReadFile(c.handle, p, &op.transferred, &op.ov)
 	} else {
-		err = windows.WriteFile(c.handle, p, &transferred, &ov)
+		err = windows.WriteFile(c.handle, p, &op.transferred, &op.ov)
 	}
 	if err == nil {
-		return int(transferred), nil
+		return int(op.transferred), nil
 	}
 	if isRead && err == windows.ERROR_BROKEN_PIPE {
 		return 0, io.EOF
@@ -323,12 +359,12 @@ func (c *pipeConn) doOverlappedIO(p []byte, isRead bool) (int, error) {
 	}
 
 	waitMs := remainingTimeoutMs(deadline)
-	res, waitErr := windows.WaitForMultipleObjects([]windows.Handle{ev, c.closeEvent}, false, waitMs)
+	res, waitErr := windows.WaitForMultipleObjects([]windows.Handle{op.ov.HEvent, c.closeEvent}, false, waitMs)
 	switch {
 	case res == windows.WAIT_OBJECT_0:
-		getErr := windows.GetOverlappedResult(c.handle, &ov, &transferred, false)
+		getErr := op.result(c.handle, false)
 		if getErr == nil {
-			return int(transferred), nil
+			return int(op.transferred), nil
 		}
 		if isRead && getErr == windows.ERROR_BROKEN_PIPE {
 			return 0, io.EOF
@@ -338,18 +374,15 @@ func (c *pipeConn) doOverlappedIO(p []byte, isRead bool) (int, error) {
 		}
 		return 0, getErr
 	case res == windows.WAIT_OBJECT_0+1:
-		_ = windows.CancelIoEx(c.handle, &ov)
-		_ = windows.GetOverlappedResult(c.handle, &ov, &transferred, true)
+		_ = op.cancel(c.handle)
 		return 0, net.ErrClosed
 	case res == uint32(windows.WAIT_TIMEOUT) || waitErr == windows.WAIT_TIMEOUT:
-		_ = windows.CancelIoEx(c.handle, &ov)
-		if getErr := windows.GetOverlappedResult(c.handle, &ov, &transferred, true); getErr == nil {
-			return int(transferred), nil
+		if op.cancel(c.handle) == nil {
+			return int(op.transferred), nil
 		}
 		return 0, os.ErrDeadlineExceeded
 	default:
-		_ = windows.CancelIoEx(c.handle, &ov)
-		_ = windows.GetOverlappedResult(c.handle, &ov, &transferred, true)
+		_ = op.cancel(c.handle)
 		if waitErr != nil {
 			return 0, waitErr
 		}

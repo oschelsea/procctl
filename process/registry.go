@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"runtime"
+	"sort"
 	"sync"
 	"time"
 
@@ -210,6 +211,24 @@ func (r *PidRegistry) All() []PidRecord {
 		result = append(result, rec)
 	}
 	return result
+}
+
+// Survivors 返回登记的进程中身份已确认、仍在运行的那些，形如 "web(PID 123)"，按名称排序。
+// 没有登记创建时间的旧格式记录无法确认身份，不计入。
+func (r *PidRegistry) Survivors() []string {
+	var survivors []string
+	for _, rec := range r.All() {
+		for _, identity := range append([]ProcessIdentity{{Pid: rec.Pid, CreateTime: rec.CreateTime}}, rec.Leftovers...) {
+			if identity.Pid <= 0 || identity.CreateTime <= 0 {
+				continue
+			}
+			if (treeMember{pid: identity.Pid, createTime: identity.CreateTime}).alive() {
+				survivors = append(survivors, fmt.Sprintf("%s(PID %d)", rec.Name, identity.Pid))
+			}
+		}
+	}
+	sort.Strings(survivors)
+	return survivors
 }
 
 // saveLocked 原子写入注册表文件（调用者需持有锁）。

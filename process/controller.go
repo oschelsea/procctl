@@ -2,6 +2,7 @@ package process
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sort"
@@ -15,6 +16,9 @@ import (
 // 超过该时长仍无法进入 RUNNING 即视为启动失败，避免无限重试配置导致编排无限挂起。
 const waitReadyBackoffGrace = 3 * time.Minute
 
+// errShuttingDown 是关闭流程开始后拒绝或中止启动的原因。
+var errShuttingDown = errors.New("控制器正在关闭，拒绝启动新进程")
+
 // Controller 负责编排依赖关系和全局生命周期；单进程状态由 ProcessSupervisor 独占。
 type Controller struct {
 	// opGate 是容量为 1 的操作门：启停、重载等操作逐个执行，写入即占用，读出即释放。
@@ -26,6 +30,9 @@ type Controller struct {
 	supervisors  map[string]*ProcessSupervisor
 	topo         []string
 	shuttingDown bool
+	// startsCtx 在关闭流程开始时取消，所有启动类操作的等待都受它约束（见 startContext）。
+	startsCtx    context.Context
+	cancelStarts context.CancelCauseFunc
 	// registry 与 newSupervisor 供配置重载时为新增或变更的进程创建 supervisor。
 	registry      *PidRegistry
 	newSupervisor func(config.ProcessSpec) *ProcessSupervisor
@@ -50,8 +57,11 @@ func NewController(specs []config.ProcessSpec, registry *PidRegistry) (*Controll
 	if err != nil {
 		return nil, err
 	}
+	startsCtx, cancelStarts := context.WithCancelCause(context.Background())
 	c := &Controller{
 		opGate:           make(chan struct{}, 1),
+		startsCtx:        startsCtx,
+		cancelStarts:     cancelStarts,
 		specs:            make(map[string]config.ProcessSpec, len(specs)),
 		supervisors:      make(map[string]*ProcessSupervisor, len(specs)),
 		topo:             topo,
@@ -86,6 +96,19 @@ func (c *Controller) acquireOp(ctx context.Context) error {
 
 func (c *Controller) releaseOp() { <-c.opGate }
 
+// startContext 返回启动类操作使用的上下文：继承 ctx，并在关闭流程开始时立即取消。
+//
+// 启动要等依赖就绪，可能长达数分钟，期间一直占用操作门。关闭必须能打断它：
+// 否则关闭流程要等到启动超时才能开始停止进程，预算早已耗尽，所有受管进程都会被直接强制终止。
+func (c *Controller) startContext(ctx context.Context) (context.Context, func()) {
+	startCtx, cancel := context.WithCancelCause(ctx)
+	detach := context.AfterFunc(c.startsCtx, func() { cancel(context.Cause(c.startsCtx)) })
+	return startCtx, func() {
+		detach()
+		cancel(nil)
+	}
+}
+
 func (c *Controller) StartProcess(ctx context.Context, name string) error {
 	if err := c.acquireOp(ctx); err != nil {
 		return err
@@ -94,6 +117,8 @@ func (c *Controller) StartProcess(ctx context.Context, name string) error {
 	if err := c.ensureAcceptingStarts(); err != nil {
 		return err
 	}
+	ctx, done := c.startContext(ctx)
+	defer done()
 	if _, ok := c.specs[name]; !ok {
 		return fmt.Errorf("进程不存在: %s", name)
 	}
@@ -151,6 +176,8 @@ func (c *Controller) RestartProcess(ctx context.Context, name string) error {
 	if err := c.ensureAcceptingStarts(); err != nil {
 		return err
 	}
+	ctx, done := c.startContext(ctx)
+	defer done()
 	spec, ok := c.specs[name]
 	if !ok {
 		return fmt.Errorf("进程不存在: %s", name)
@@ -165,13 +192,20 @@ func (c *Controller) RestartProcess(ctx context.Context, name string) error {
 			return err
 		}
 	}
+	// 拉起依赖期间关闭流程可能已经开始，此时不能再动目标进程。
+	if err := c.ensureAcceptingStarts(); err != nil {
+		return err
+	}
 	return c.describeStartFailure(ctx, name, c.supervisors[name].Restart(ctx))
 }
 
 // describeStartFailure 为启动目标进程的错误补充说明：命令没能启动、但已按重启策略安排重试时，
 // 操作仍按失败返回（进程并没有起来），同时让调用方知道稍后会自动重试。
 func (c *Controller) describeStartFailure(ctx context.Context, name string, err error) error {
-	if err != nil && ctx.Err() == nil && c.supervisors[name].Snapshot().Phase == PhaseBackoff {
+	if err != nil && ctx.Err() != nil {
+		return context.Cause(ctx)
+	}
+	if err != nil && c.supervisors[name].Snapshot().Phase == PhaseBackoff {
 		return fmt.Errorf("启动失败，已按重启策略安排自动重试: %w", err)
 	}
 	return err
@@ -185,6 +219,8 @@ func (c *Controller) StartAll(ctx context.Context) []ProcessOperationResult {
 	if err := c.ensureAcceptingStarts(); err != nil {
 		return []ProcessOperationResult{{Name: "*", Err: err}}
 	}
+	ctx, done := c.startContext(ctx)
+	defer done()
 	selected := map[string]bool{}
 	for name, spec := range c.specs {
 		if spec.Enabled && spec.AutoStart {
@@ -256,8 +292,8 @@ func (c *Controller) startSelected(ctx context.Context, name string) error {
 		return fmt.Errorf("进程已禁用")
 	}
 	// 预算可能已被前面的层用完，或编排已被取消：不再拉起一个无法等到它就绪的进程。
-	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("启动编排已中止，进程未启动: %w", err)
+	if ctx.Err() != nil {
+		return fmt.Errorf("启动编排已中止，进程未启动: %w", context.Cause(ctx))
 	}
 	if err := c.startSupervisor(ctx, name, true); err != nil {
 		return fmt.Errorf("等待就绪: %w", err)
@@ -285,9 +321,10 @@ func (c *Controller) StopAll(ctx context.Context) []ProcessOperationResult {
 // Shutdown 停止全部进程并关闭各 supervisor。ctx 限定的是停止流程的预算：
 // 等待进行中的操作结束不受它限制，否则会带着仍在运行的受管进程直接退出。
 func (c *Controller) Shutdown(ctx context.Context) []ProcessOperationResult {
+	// 先中止进行中的启动再排队，见 startContext。
+	c.BeginShutdown()
 	c.opGate <- struct{}{}
 	defer c.releaseOp()
-	c.BeginShutdown()
 	results := c.stopAllLocked(ctx)
 	// Close 阶段同样按依赖层并行，避免多进程串行关闭（每进程最多约 40s）耗尽总预算
 	all := make(map[string]bool, len(c.specs))
@@ -318,11 +355,12 @@ func (c *Controller) Shutdown(ctx context.Context) []ProcessOperationResult {
 	return results
 }
 
-// BeginShutdown 原子关闭启动闸门；可在耗时的停止流程开始前调用。
+// BeginShutdown 关闭启动闸门并中止进行中的启动等待；可在耗时的停止流程开始前调用，可重复调用。
 func (c *Controller) BeginShutdown() {
 	c.mu.Lock()
 	c.shuttingDown = true
 	c.mu.Unlock()
+	c.cancelStarts(errShuttingDown)
 }
 
 // IsShuttingDown 返回控制器是否已进入关闭流程（BeginShutdown 已调用）。
@@ -418,7 +456,10 @@ func (c *Controller) startSupervisor(ctx context.Context, name string, waitReady
 	if !waitReady {
 		return c.describeStartFailure(ctx, name, err)
 	}
-	if err != nil && (ctx.Err() != nil || supervisor.Snapshot().Phase != PhaseBackoff) {
+	if err != nil && ctx.Err() != nil {
+		return context.Cause(ctx)
+	}
+	if err != nil && supervisor.Snapshot().Phase != PhaseBackoff {
 		return err
 	}
 	// 没有健康检查的进程启动成功即就绪。不再查询状态：一次性任务此时可能已经正常结束，
@@ -475,7 +516,7 @@ func (c *Controller) waitReady(ctx context.Context, name string) error {
 		}
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return context.Cause(ctx)
 		case <-ticker.C:
 		}
 	}
@@ -485,7 +526,7 @@ func (c *Controller) ensureAcceptingStarts() error {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	if c.shuttingDown {
-		return fmt.Errorf("控制器正在关闭，拒绝启动新进程")
+		return errShuttingDown
 	}
 	return nil
 }

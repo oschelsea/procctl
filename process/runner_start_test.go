@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"procctl/config"
+	"procctl/internal/rollfile"
 )
 
 func runToExit(t *testing.T, spec config.ProcessSpec) ProcessExit {
@@ -155,7 +156,7 @@ func TestRunnerAppendsWhenArchivingFails(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "out.log")
 	writeSizedFile(t, path, "old", 64)
-	if err := os.MkdirAll(filepath.Join(outputArchiveName(path, 1), "occupied"), 0755); err != nil {
+	if err := os.MkdirAll(filepath.Join(rollfile.ArchiveName(path, 1), "occupied"), 0755); err != nil {
 		t.Fatal(err)
 	}
 	spec.Output = config.OutputSpec{Redirect: true, StdoutFile: path, MaxSize: 10, MaxBackups: 1}
@@ -164,16 +165,6 @@ func TestRunnerAppendsWhenArchivingFails(t *testing.T) {
 	}
 	if got := fileText(t, path); !strings.HasPrefix(got, "old") || !strings.HasSuffix(got, "stdout line\n") {
 		t.Fatalf("output = %q", got)
-	}
-}
-
-func TestOutputArchiveName(t *testing.T) {
-	for input, want := range map[string]string{
-		"stdout.log": "stdout.2.log", "app.out.log": "app.out.2.log", "stdout": "stdout.2", filepath.Join("a.b", "out"): filepath.Join("a.b", "out.2"),
-	} {
-		if got := outputArchiveName(input, 2); got != want {
-			t.Errorf("outputArchiveName(%q) = %q, want %q", input, got, want)
-		}
 	}
 }
 

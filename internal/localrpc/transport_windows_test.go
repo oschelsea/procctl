@@ -5,6 +5,7 @@ package localrpc
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
@@ -204,5 +206,81 @@ func TestRemainingTimeout(t *testing.T) {
 	// 超出 32 位毫秒数的时限不能绕回成很短的等待，也不能变成无限等待。
 	if got := remainingTimeoutMs(time.Now().Add(100 * 24 * time.Hour)); got != windows.INFINITE-1 {
 		t.Errorf("very long deadline = %d, want %d", got, uint32(windows.INFINITE-1))
+	}
+}
+
+// smallFrames、largeFrames 在 depth 层递归之下执行 fn。两者栈帧大小不同，组合起来可以细粒度地调整 fn 运行时
+// goroutine 栈的占用量；层数足够多时必然迫使栈增长、整体搬到新地址。
+//
+//go:noinline
+func smallFrames(depth int, fn func()) byte {
+	var frame [16]byte
+	frame[depth%len(frame)] = byte(depth)
+	if depth == 0 {
+		fn()
+		return frame[0]
+	}
+	return smallFrames(depth-1, fn) + frame[1]
+}
+
+//go:noinline
+func largeFrames(depth int, fn func()) byte {
+	var frame [32]byte
+	frame[depth%len(frame)] = byte(depth)
+	if depth == 0 {
+		fn()
+		return frame[0]
+	}
+	return largeFrames(depth-1, fn) + frame[1]
+}
+
+// I/O 挂起期间 goroutine 的栈可能增长并整体搬走，而内核一直握着提交时的地址，直到完成才回写。
+// 因此交给内核的状态与缓冲区都不能随栈移动。
+func TestOverlappedStateDoesNotMoveWithTheStack(t *testing.T) {
+	done := make(chan struct{})
+	go func() { // 新 goroutine 的栈很小，递归必然触发搬移
+		defer close(done)
+		buffer := make([]byte, 8)
+		op, err := newOverlappedOp(buffer)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer op.release()
+		state, data := uintptr(unsafe.Pointer(op)), uintptr(unsafe.Pointer(&buffer[0]))
+		smallFrames(10_000, func() {})
+		if uintptr(unsafe.Pointer(op)) != state || uintptr(unsafe.Pointer(&buffer[0])) != data {
+			t.Error("memory handed to the kernel moved together with the goroutine stack")
+		}
+	}()
+	<-done
+}
+
+// 用真实的管道读取验证同一件事：在不同的栈占用量下挂起读取，其中总有一些会在挂起之后触发栈增长。
+// 状态若在栈上，读取会得到错误的长度，或报告“I/O 尚未完成”。
+func TestPipeReadSurvivesStackGrowth(t *testing.T) {
+	server, client := pipePair(t)
+	conn := server.(*pipeConn)
+	for outer := range 4 {
+		for inner := range 150 {
+			result := make(chan string, 1)
+			buffer := make([]byte, 8)
+			go func() {
+				largeFrames(outer, func() {
+					smallFrames(inner, func() {
+						_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+						n, err := conn.Read(buffer)
+						result <- fmt.Sprintf("%q %v", buffer[:n], err)
+					})
+				})
+			}()
+			time.Sleep(time.Millisecond) // 等读取挂起
+			if _, err := client.Write([]byte("ping")); err != nil {
+				t.Fatal(err)
+			}
+			if got := <-result; got != `"ping" <nil>` {
+				t.Fatalf("stack depth %d/%d: read %s", outer, inner, got)
+			}
+		}
 	}
 }
