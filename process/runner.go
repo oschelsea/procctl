@@ -92,6 +92,9 @@ func (r *OSProcessRunner) Start(spec config.ProcessSpec, generation uint64) (*Pr
 	cmd.Env = mergeEnvironment(spec.Exec.Environment)
 	setupSysProcAttr(cmd, spec.Exec.VisibleConsole)
 	configureVisibleConsoleCommandLine(cmd, spec)
+	if !spec.Exec.VisibleConsole {
+		configureBatchCommandLine(cmd, spec.Exec.Args)
+	}
 	// 可见控制台模式由 cmd /c start 创建真实子进程控制台；外层包装进程
 	// 的输出不参与显示，避免守护进程的 NUL 句柄覆盖真实控制台输出。
 	closers := configureSpecOutput(cmd, spec.Output, spec.Exec.VisibleConsole)
@@ -175,7 +178,14 @@ func runShutdownCommand(ctx context.Context, spec config.ProcessSpec) bool {
 	// 显式置 nil 由 os/exec 直接绑定 NUL/devnull，避免创建管道导致孙进程继承后阻塞 Wait
 	cmd.Stdout = nil
 	cmd.Stderr = nil
-	hideHelperWindow(cmd)
+	prepareHelperCommand(cmd)
+	configureBatchCommandLine(cmd, spec.Shutdown.Args)
+	// 关闭命令常是脚本，真正发出请求的是它调用的 curl 等客户端：只终止脚本本身，客户端会继续运行，
+	// 可能在新实例启动之后才把关闭请求发出去。
+	cmd.Cancel = func() error {
+		forceKillTree(cmd.Process.Pid)
+		return nil
+	}
 	err := cmd.Run()
 	if err == nil {
 		return true
@@ -245,11 +255,12 @@ func buildSpecCommand(spec config.ProcessSpec) []string {
 		// 外层 cmd 持续等待真实进程。批处理文件额外使用 cmd /c call，
 		// 确保脚本结束后窗口也退出，从而能立即触发自动重启。
 		prefix := []string{"cmd", "/d", "/c", "start", "/wait", visibleConsoleTitle(spec)}
-		if isBatchCommand(command) {
+		batch := launchesBatch(spec)
+		if batch {
 			prefix = append(prefix, "cmd", "/d", "/c", "call")
 		}
 		result := append(append(prefix, command), spec.Exec.Args...)
-		if isBatchCommand(command) {
+		if batch {
 			// cmd /c call 在子进程被外部强制关闭时可能仍返回 0；
 			// 追加失败哨兵，让 on-failure 策略能识别为异常退出。
 			result = append(result, "&", "exit", "/b", "1")
@@ -272,6 +283,27 @@ func quoteCmdArg(arg string) string {
 func isBatchCommand(command string) bool {
 	ext := strings.ToLower(filepath.Ext(strings.TrimSpace(command)))
 	return ext == ".cmd" || ext == ".bat"
+}
+
+// launchesBatch 判断可见控制台模式下 start 实际运行的是不是批处理。
+// 命令可以省略扩展名：npm、mvn 等按 PATHEXT 找到的是 .cmd。start 直接运行批处理时用的是 cmd /K，
+// 脚本结束后窗口也不关闭，控制器就永远得不到它退出的消息。
+func launchesBatch(spec config.ProcessSpec) bool {
+	command := strings.TrimSpace(spec.Exec.Command)
+	if isBatchCommand(command) {
+		return true
+	}
+	// 与 start 的查找顺序一致：先工作目录，再 PATH。
+	candidates := []string{command}
+	if !filepath.IsAbs(command) {
+		candidates = []string{filepath.Join(spec.Exec.WorkingDir, command), command}
+	}
+	for _, candidate := range candidates {
+		if resolved, err := exec.LookPath(candidate); err == nil {
+			return isBatchCommand(resolved)
+		}
+	}
+	return false
 }
 
 func mergeEnvironment(overrides map[string]string) []string {

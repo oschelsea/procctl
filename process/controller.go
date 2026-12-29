@@ -19,6 +19,9 @@ const waitReadyBackoffGrace = 3 * time.Minute
 // errShuttingDown 是关闭流程开始后拒绝或中止启动的原因。
 var errShuttingDown = errors.New("控制器正在关闭，拒绝启动新进程")
 
+// errStopHandedOver 是关闭流程开始后停止操作提前返回的原因：已发出的停止没有中断，由关闭流程接着完成。
+var errStopHandedOver = errors.New("控制器正在关闭，由关闭流程继续停止")
+
 // Controller 负责编排依赖关系和全局生命周期；单进程状态由 ProcessSupervisor 独占。
 type Controller struct {
 	// opGate 是容量为 1 的操作门：启停、重载等操作逐个执行，写入即占用，读出即释放。
@@ -30,9 +33,9 @@ type Controller struct {
 	supervisors  map[string]*ProcessSupervisor
 	topo         []string
 	shuttingDown bool
-	// startsCtx 在关闭流程开始时取消，所有启动类操作的等待都受它约束（见 startContext）。
-	startsCtx    context.Context
-	cancelStarts context.CancelCauseFunc
+	// opsCtx 在关闭流程开始时取消，占用操作门的操作的等待都受它约束（见 operationContext）。
+	opsCtx    context.Context
+	cancelOps context.CancelCauseFunc
 	// registry 与 newSupervisor 供配置重载时为新增或变更的进程创建 supervisor。
 	registry      *PidRegistry
 	newSupervisor func(config.ProcessSpec) *ProcessSupervisor
@@ -57,11 +60,11 @@ func NewController(specs []config.ProcessSpec, registry *PidRegistry) (*Controll
 	if err != nil {
 		return nil, err
 	}
-	startsCtx, cancelStarts := context.WithCancelCause(context.Background())
+	opsCtx, cancelOps := context.WithCancelCause(context.Background())
 	c := &Controller{
 		opGate:           make(chan struct{}, 1),
-		startsCtx:        startsCtx,
-		cancelStarts:     cancelStarts,
+		opsCtx:           opsCtx,
+		cancelOps:        cancelOps,
 		specs:            make(map[string]config.ProcessSpec, len(specs)),
 		supervisors:      make(map[string]*ProcessSupervisor, len(specs)),
 		topo:             topo,
@@ -96,17 +99,27 @@ func (c *Controller) acquireOp(ctx context.Context) error {
 
 func (c *Controller) releaseOp() { <-c.opGate }
 
-// startContext 返回启动类操作使用的上下文：继承 ctx，并在关闭流程开始时立即取消。
+// operationContext 返回占用操作门的操作使用的上下文：继承 ctx，并在关闭流程开始时立即取消。
 //
-// 启动要等依赖就绪，可能长达数分钟，期间一直占用操作门。关闭必须能打断它：
-// 否则关闭流程要等到启动超时才能开始停止进程，预算早已耗尽，所有受管进程都会被直接强制终止。
-func (c *Controller) startContext(ctx context.Context) (context.Context, func()) {
-	startCtx, cancel := context.WithCancelCause(ctx)
-	detach := context.AfterFunc(c.startsCtx, func() { cancel(context.Cause(c.startsCtx)) })
-	return startCtx, func() {
+// 启动要等依赖就绪，停止要等实例优雅退出，都可能长达数分钟，期间一直占用操作门。关闭必须能打断这些等待：
+// 否则关闭流程排队等门时预算就已耗尽，轮到它时其余受管进程只能直接强制终止。
+// 被打断的只是等待：已经发给 supervisor 的停止照常进行，关闭流程随后接着等它完成。
+func (c *Controller) operationContext(ctx context.Context) (context.Context, func()) {
+	opCtx, cancel := context.WithCancelCause(ctx)
+	// 关闭已经开始的必须在返回之前取消：AfterFunc 在另一个协程中执行，来不及拦住紧接着发出的停止请求。
+	if c.opsCtx.Err() != nil {
+		cancel(context.Cause(c.opsCtx))
+	}
+	detach := context.AfterFunc(c.opsCtx, func() { cancel(context.Cause(c.opsCtx)) })
+	return opCtx, func() {
 		detach()
 		cancel(nil)
 	}
+}
+
+// interruptedByShutdown 判断 operationContext 返回的上下文是否因关闭流程开始而取消。
+func interruptedByShutdown(ctx context.Context) bool {
+	return errors.Is(context.Cause(ctx), errShuttingDown)
 }
 
 func (c *Controller) StartProcess(ctx context.Context, name string) error {
@@ -117,7 +130,7 @@ func (c *Controller) StartProcess(ctx context.Context, name string) error {
 	if err := c.ensureAcceptingStarts(); err != nil {
 		return err
 	}
-	ctx, done := c.startContext(ctx)
+	ctx, done := c.operationContext(ctx)
 	defer done()
 	if _, ok := c.specs[name]; !ok {
 		return fmt.Errorf("进程不存在: %s", name)
@@ -165,7 +178,13 @@ func (c *Controller) StopProcess(ctx context.Context, name string) error {
 	if !ok {
 		return fmt.Errorf("进程不存在: %s", name)
 	}
-	return supervisor.Stop(ctx)
+	ctx, done := c.operationContext(ctx)
+	defer done()
+	err := supervisor.Stop(ctx)
+	if err != nil && interruptedByShutdown(ctx) {
+		return errStopHandedOver
+	}
+	return err
 }
 
 func (c *Controller) RestartProcess(ctx context.Context, name string) error {
@@ -176,7 +195,7 @@ func (c *Controller) RestartProcess(ctx context.Context, name string) error {
 	if err := c.ensureAcceptingStarts(); err != nil {
 		return err
 	}
-	ctx, done := c.startContext(ctx)
+	ctx, done := c.operationContext(ctx)
 	defer done()
 	spec, ok := c.specs[name]
 	if !ok {
@@ -219,7 +238,7 @@ func (c *Controller) StartAll(ctx context.Context) []ProcessOperationResult {
 	if err := c.ensureAcceptingStarts(); err != nil {
 		return []ProcessOperationResult{{Name: "*", Err: err}}
 	}
-	ctx, done := c.startContext(ctx)
+	ctx, done := c.operationContext(ctx)
 	defer done()
 	selected := map[string]bool{}
 	for name, spec := range c.specs {
@@ -315,13 +334,28 @@ func (c *Controller) StopAll(ctx context.Context) []ProcessOperationResult {
 		return []ProcessOperationResult{{Name: "*", Err: err}}
 	}
 	defer c.releaseOp()
-	return c.stopAllLocked(ctx)
+	ctx, done := c.operationContext(ctx)
+	defer done()
+	results := c.stopAllLocked(ctx)
+	if interruptedByShutdown(ctx) {
+		for i := range results {
+			results[i].Err = errStopHandedOver
+		}
+	}
+	return results
+}
+
+// Reserve 占住操作门并返回释放函数（可重复调用），期间所有启停、重载以及 Shutdown 都排队等待。
+// 供控制器在开始接收外部命令之前预留：清理上次遗留的实例必须先于任何启动，否则新实例会与旧实例同时运行。
+func (c *Controller) Reserve() (release func()) {
+	c.opGate <- struct{}{}
+	return sync.OnceFunc(c.releaseOp)
 }
 
 // Shutdown 停止全部进程并关闭各 supervisor。ctx 限定的是停止流程的预算：
 // 等待进行中的操作结束不受它限制，否则会带着仍在运行的受管进程直接退出。
 func (c *Controller) Shutdown(ctx context.Context) []ProcessOperationResult {
-	// 先中止进行中的启动再排队，见 startContext。
+	// 先打断进行中的操作再排队，见 operationContext。
 	c.BeginShutdown()
 	c.opGate <- struct{}{}
 	defer c.releaseOp()
@@ -355,12 +389,16 @@ func (c *Controller) Shutdown(ctx context.Context) []ProcessOperationResult {
 	return results
 }
 
-// BeginShutdown 关闭启动闸门并中止进行中的启动等待；可在耗时的停止流程开始前调用，可重复调用。
+// BeginShutdown 关闭启动闸门并打断进行中的操作；可在耗时的停止流程开始前调用，可重复调用。
+// 各 supervisor 从此也不再自行重启进程，但还不停止正在运行的实例。
 func (c *Controller) BeginShutdown() {
 	c.mu.Lock()
 	c.shuttingDown = true
+	for _, supervisor := range c.supervisors {
+		supervisor.refuseStarts()
+	}
 	c.mu.Unlock()
-	c.cancelStarts(errShuttingDown)
+	c.cancelOps(errShuttingDown)
 }
 
 // IsShuttingDown 返回控制器是否已进入关闭流程（BeginShutdown 已调用）。
@@ -392,6 +430,8 @@ func (c *Controller) Snapshot(name string) (ProcessSnapshot, bool) {
 	return supervisor.Snapshot(), true
 }
 
+// stopAllLocked 按依赖逆序逐层停止全部进程，返回没能停止的进程。调用方须占用操作门。
+// ctx 结束后不再向后面的层发停止请求：上一层可能还没有停完，它们依赖的进程不能先被停掉。
 func (c *Controller) stopAllLocked(ctx context.Context) []ProcessOperationResult {
 	results := make([]ProcessOperationResult, 0, len(c.topo))
 	selected := make(map[string]bool, len(c.specs))
@@ -401,6 +441,14 @@ func (c *Controller) stopAllLocked(ctx context.Context) []ProcessOperationResult
 	levels := c.levels(selected)
 	for levelIndex := len(levels) - 1; levelIndex >= 0; levelIndex-- {
 		level := levels[levelIndex]
+		if ctx.Err() != nil {
+			for _, name := range level {
+				if c.supervisors[name].Snapshot().PID > 0 {
+					results = append(results, ProcessOperationResult{Name: name, Err: fmt.Errorf("尚未停止: %w", context.Cause(ctx))})
+				}
+			}
+			continue
+		}
 		levelResults := make([]ProcessOperationResult, len(level))
 		var wg sync.WaitGroup
 		for i, name := range level {

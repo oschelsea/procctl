@@ -49,6 +49,7 @@ type ReloadResult struct {
 // 若没有在运行，会像 StartProcess 一样被一并拉起。依赖某个变更进程的其他进程不会被连带重启。
 //
 // 新配置整体校验不通过，或会用版本占位符没有解析成功的配置替换正在运行的实例时，返回错误，不做任何变更。
+// 停止旧实例期间控制器开始关闭时同样返回错误：新配置不生效，尚未停完的实例交给关闭流程接着停止。
 // 除此之外配置一定会生效：
 // 之后的失败（旧实例停不掉、新实例未就绪等）体现在各进程的结果里。
 func (c *Controller) Reload(ctx context.Context, specs []config.ProcessSpec) ([]ReloadResult, error) {
@@ -124,10 +125,10 @@ func (c *Controller) Reload(ctx context.Context, specs []config.ProcessSpec) ([]
 	// 版本占位符找不到匹配的文件（例如旧版本已删、新版本尚未放好）时，新实例多半起不来。
 	// 不能为它停掉正在运行的旧实例；拒绝整个重载，与配置校验不通过一样不做任何变更。
 	for _, name := range slices.Sorted(maps.Keys(targets)) {
-		if !targets[name] || !hadInstance[name] || c.specs[name].UnresolvedLatestVersion() != "" {
+		if !targets[name] || !hadInstance[name] {
 			continue
 		}
-		if text := next[name].UnresolvedLatestVersion(); text != "" {
+		if text := next[name].NewlyUnresolvedVersion(c.specs[name]); text != "" {
 			return nil, fmt.Errorf("进程 %s 的配置 %q 没有找到匹配的版本，拒绝用它替换正在运行的实例", name, text)
 		}
 	}
@@ -143,9 +144,17 @@ func (c *Controller) Reload(ctx context.Context, specs []config.ProcessSpec) ([]
 	}
 	// 停止旧实例只受预算约束，不随调用方取消：procctl stop 会取消进行中的 RPC 请求，
 	// 若取消传到这里，正在优雅退出的旧实例会被当作"停不下来"而立即强制终止。
-	retireCtx, cancelRetire := withoutCancel(ctx)
-	inherited, retireErrs := c.retireLocked(retireCtx, retiring, removed)
-	cancelRetire()
+	// 控制器开始关闭则立即让位：关闭流程要停止全部进程，不能让其余进程等在后面、耗尽关闭预算。
+	detached, cancelDetached := withoutCancel(ctx)
+	retireCtx, retireDone := c.operationContext(detached)
+	retired, inherited, retireErrs := c.retireLocked(retireCtx, retiring, removed)
+	retireDone()
+	cancelDetached()
+	if len(retired) < len(retiring) {
+		c.restoreRetiredLocked(retired, inherited)
+		slog.Warn("控制器正在关闭，配置重载已中止，新配置未生效")
+		return nil, fmt.Errorf("重载已中止，新配置未生效: %w", errShuttingDown)
+	}
 
 	created := make(map[string]*ProcessSupervisor, len(next))
 	for name, action := range actions {
@@ -167,6 +176,9 @@ func (c *Controller) Reload(ctx context.Context, specs []config.ProcessSpec) ([]
 		case ReloadAdded, ReloadChanged:
 			c.specs[name] = next[name]
 			c.supervisors[name] = created[name]
+			if c.shuttingDown {
+				created[name].refuseStarts()
+			}
 		}
 	}
 	c.topo = topo
@@ -189,12 +201,14 @@ func (c *Controller) Reload(ctx context.Context, specs []config.ProcessSpec) ([]
 	startOK := map[string]bool{}
 	startErrs := map[string]error{}
 	if len(selected) > 0 {
-		startCtx, done := c.startContext(ctx)
+		startCtx, done := c.operationContext(ctx)
 		defer done()
 		if abortErr := reloadStartAborted(startCtx); abortErr != nil {
 			// 停止阶段结束时已不能再启动：不带着已取消的上下文去启动，结果里说清楚原因。
 			for name := range selected {
-				if _, isBlocked := blocked[name]; !isBlocked {
+				_, isBlocked := blocked[name]
+				// 作为依赖被选中的未变更进程本来就在运行，不受影响。
+				if running := actions[name] == ReloadUnchanged && hadInstance[name]; !isBlocked && !running {
 					startErrs[name] = abortErr
 				}
 			}
@@ -259,20 +273,27 @@ func reloadStartAborted(ctx context.Context) error {
 // retireLocked 让 retiring 中的进程退役（停止实例并关闭 supervisor），按当前依赖图的逆序分层并行。
 // sweepLeftovers 标出哪些进程要连同上一实例残留的进程一起终止；其余进程的残留进程在返回值中交出。
 // 另返回无法确认实例已退出的进程及原因。调用方须占用操作门。
-func (c *Controller) retireLocked(ctx context.Context, retiring, sweepLeftovers map[string]bool) (map[string]*leftoverTree, map[string]error) {
-	inherited := map[string]*leftoverTree{}
-	errs := map[string]error{}
+//
+// ctx 来自 operationContext；控制器开始关闭时不再等待，retired 只包含已经退役的进程，其余的 supervisor 仍可使用。
+func (c *Controller) retireLocked(ctx context.Context, retiring, sweepLeftovers map[string]bool) (retired map[string]bool, inherited map[string]*leftoverTree, errs map[string]error) {
+	retired = map[string]bool{}
+	inherited = map[string]*leftoverTree{}
+	errs = map[string]error{}
 	var resultMu sync.Mutex
 	levels := c.levels(retiring)
-	for levelIndex := len(levels) - 1; levelIndex >= 0; levelIndex-- {
+	for levelIndex := len(levels) - 1; levelIndex >= 0 && !interruptedByShutdown(ctx); levelIndex-- {
 		var wg sync.WaitGroup
 		for _, name := range levels[levelIndex] {
 			wg.Add(1)
 			go func(processName string) {
 				defer wg.Done()
 				tree, err := c.supervisors[processName].Retire(ctx, sweepLeftovers[processName])
+				if errors.Is(err, errShuttingDown) {
+					return
+				}
 				resultMu.Lock()
 				defer resultMu.Unlock()
+				retired[processName] = true
 				if tree != nil {
 					inherited[processName] = tree
 				}
@@ -283,7 +304,22 @@ func (c *Controller) retireLocked(ctx context.Context, retiring, sweepLeftovers 
 		}
 		wg.Wait()
 	}
-	return inherited, errs
+	return retired, inherited, errs
+}
+
+// restoreRetiredLocked 在重载中止后为已经退役的进程按原配置重建 supervisor，使进程集合与依赖图保持原样，
+// 供随后的关闭流程使用。这些进程的实例已经停止，不会再启动。
+func (c *Controller) restoreRetiredLocked(retired map[string]bool, inherited map[string]*leftoverTree) {
+	restored := make(map[string]*ProcessSupervisor, len(retired))
+	for name := range retired {
+		supervisor := c.newSupervisor(c.specs[name])
+		supervisor.refuseStarts()
+		supervisor.adoptLeftovers(inherited[name])
+		restored[name] = supervisor
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	maps.Copy(c.supervisors, restored)
 }
 
 func namesWithAction(actions map[string]ReloadAction, wanted ReloadAction) []string {

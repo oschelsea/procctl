@@ -75,6 +75,67 @@ func TestNullLikePlaceholderValues(t *testing.T) {
 }
 
 // 报错中的行号要对应用户的文件，否则在长配置里会把人引到错误的位置。
+// 带引号的占位符解析为空，与不带引号时相同：表示"未配置"，取默认值，而不是使整份配置无法加载。
+// 引用这些占位符的别名在列表中仍是一个空字符串，在映射中仍是"未配置"。
+func TestBlankPlaceholdersWithQuotesAndAliases(t *testing.T) {
+	spec := mustLoadProcess(t, t.TempDir(), `    priority: "${PROCCTL_TEST_NONE:}"
+    autoStart: '${PROCCTL_TEST_NONE:}'
+    exec:
+      command: server
+      environment:
+        SECRET: &secret "${PROCCTL_TEST_NONE:}"
+        BARE: &bare ${PROCCTL_TEST_NONE:}
+      args: [-a, *secret, -b, *bare, &item "${PROCCTL_TEST_NONE:}", -c]
+    shutdown:
+      timeout: *item
+      args: [*item]
+    restart:
+      initialDelay: "${PROCCTL_TEST_NONE:}"
+    output: {maxSize: "${PROCCTL_TEST_NONE:}"}
+`)
+	if got := strings.Join(spec.Exec.Args, "|"); got != "-a||-b|||-c" || len(spec.Shutdown.Args) != 1 {
+		t.Errorf("args = %q, shutdown args = %q", spec.Exec.Args, spec.Shutdown.Args)
+	}
+	if value, ok := spec.Exec.Environment["SECRET"]; !ok || value != "" || len(spec.Exec.Environment) != 2 {
+		t.Errorf("environment = %q", spec.Exec.Environment)
+	}
+	if !spec.AutoStart || spec.Priority != 0 || spec.Shutdown.Timeout != defaultShutdownTimeout ||
+		spec.Restart.InitialDelay != defaultRestartInitialDelay || spec.Output.MaxSize != 0 {
+		t.Errorf("defaults were not applied: %+v", spec)
+	}
+}
+
+// 列表中没有写值的一项会被解码器丢弃，后面的参数随之前移：必须报错并指出位置。
+func TestEmptyListItemIsRejected(t *testing.T) {
+	for name, body := range map[string]string{
+		"bare dash": "    exec:\n      command: server\n      args:\n        - --password\n        -\n        - --port\n",
+		"tilde":     "    exec: {command: server, args: [a, ~]}\n",
+		"null":      "    exec: {command: server}\n    shutdown: {args: [null]}\n",
+		"alias":     "    displayName: &none\n    exec: {command: server, args: [*none]}\n",
+		"keyword":   "    exec: {command: server}\n    cleanup: {commandLineKeywords: [~]}\n",
+	} {
+		if spec, err := loadProcess(t, t.TempDir(), body); err == nil || !strings.Contains(err.Error(), "列表中有一项没有值") {
+			t.Errorf("%s: %+v, %v", name, spec, err)
+		}
+	}
+	if spec := mustLoadProcess(t, t.TempDir(), "    exec: {command: server, args: [a, \"\", '']}\n"); len(spec.Exec.Args) != 3 {
+		t.Errorf("explicit empty strings: args = %q", spec.Exec.Args)
+	}
+}
+
+// 工作目录以分隔符结尾时，占位符所在的仍是最后一段。
+func TestWorkingDirectoryWithTrailingSeparator(t *testing.T) {
+	base := t.TempDir()
+	touch(t, base, "app-1.2.0", "x")
+	touch(t, base, "app-1.10.0", "x")
+	for _, prefix := range []string{"", filepath.ToSlash(base) + "/"} {
+		spec := mustLoadProcess(t, base, "    exec: {command: server, workingDirectory: '"+prefix+"app-${LATEST_SEMANTIC_VERSION}/'}\n")
+		if want := filepath.Join(base, "app-1.10.0"); spec.Exec.WorkingDir != want {
+			t.Errorf("workingDirectory = %q, want %q", spec.Exec.WorkingDir, want)
+		}
+	}
+}
+
 func TestUnknownFieldErrorPointsToSourceLine(t *testing.T) {
 	content := "version: 2\n\n\nprocesses:\n\n  - name: api\n\n    exec: {command: server, args: [a, b]}\n\n    typo: 1\n"
 	line := strings.Count(content[:strings.Index(content, "typo")], "\n") + 1

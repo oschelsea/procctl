@@ -227,3 +227,28 @@ func TestErrorResponse(t *testing.T) {
 		t.Errorf("ErrorResponse(nil) = %+v", got)
 	}
 }
+
+// 连上之后不发请求的客户端（或本机的端口扫描程序）不能拖慢控制器关闭。
+func TestCloseDropsIdleConnections(t *testing.T) {
+	dir := t.TempDir()
+	server, err := StartServer(dir, func(context.Context, Request) Response { return Response{OK: true} })
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := dial(testContext(t, 5*time.Second), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err := conn.Write([]byte(`{"version":`)); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(100 * time.Millisecond) // 等服务端接受连接并开始读取
+	started := time.Now()
+	if err := server.Close(testContext(t, requestReadTimeout+5*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if elapsed := time.Since(started); elapsed > requestReadTimeout/2 {
+		t.Errorf("close took %s", elapsed)
+	}
+}

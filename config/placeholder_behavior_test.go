@@ -61,6 +61,12 @@ func TestPlaceholderSyntax(t *testing.T) {
 			t.Errorf("Resolve(%q) = %q, %v; want %q", text, got, err, want)
 		}
 	}
+	// 嵌套写法会得到残缺的结果：无论外层变量是否存在都要报错。
+	for _, text := range []string{"${PROCCTL_TEST_NONE:${PROCCTL_TEST_A}}", "${PROCCTL_TEST_A:${PROCCTL_TEST_B:x}}/logs", "${PROCCTL_TEST_NONE:${LATEST_SEMANTIC_VERSION}}"} {
+		if got, err := resolver.Resolve(text); err == nil || !strings.Contains(err.Error(), "不能再使用占位符") {
+			t.Errorf("Resolve(%q) = %q, %v", text, got, err)
+		}
+	}
 	// 多个未知占位符时报告第一个，便于按顺序修正。
 	if _, err := resolver.Resolve("${PROCCTL_TEST_X} ${PROCCTL_TEST_Y}"); err == nil || !strings.Contains(err.Error(), "PROCCTL_TEST_X") {
 		t.Errorf("error = %v, want it to name PROCCTL_TEST_X", err)
@@ -107,11 +113,11 @@ func TestLoaderFailsOnUnknownPlaceholder(t *testing.T) {
 	}
 }
 
-// ${LATEST_SEMANTIC_VERSION} 可用于命令、参数、环境变量、关闭命令和输出路径，都以工作目录为查找范围。
+// ${LATEST_SEMANTIC_VERSION} 可用于命令、参数、环境变量和关闭命令，都以工作目录为查找范围。
 func TestLatestVersionInEveryDocumentedField(t *testing.T) {
 	base := t.TempDir()
 	for _, version := range []string{"1.9.0", "1.10.0"} {
-		for _, pattern := range []string{"run-%.exe", "app-%.jar", "stop-%.exe", "env-%.cfg", "out-%.log", "err-%.log"} {
+		for _, pattern := range []string{"run-%.exe", "app-%.jar", "stop-%.exe", "env-%.cfg"} {
 			touch(t, base, "app", strings.Replace(pattern, "%", version, 1))
 		}
 	}
@@ -124,9 +130,6 @@ func TestLatestVersionInEveryDocumentedField(t *testing.T) {
     shutdown:
       command: stop-${LATEST_SEMANTIC_VERSION}.exe
       args: ["app-${LATEST_SEMANTIC_VERSION}.jar"]
-    output:
-      stdoutFile: out-${LATEST_SEMANTIC_VERSION}.log
-      stderrFile: err-${LATEST_SEMANTIC_VERSION}.log
 `)
 	dir := filepath.Join(base, "app")
 	for field, pair := range map[string][2]string{
@@ -135,8 +138,6 @@ func TestLatestVersionInEveryDocumentedField(t *testing.T) {
 		"environment":   {spec.Exec.Environment["CONFIG"], "env-1.10.0.cfg"},
 		"shutdown":      {spec.Shutdown.Command, filepath.Join(dir, "stop-1.10.0.exe")},
 		"shutdown.args": {spec.Shutdown.Args[0], "app-1.10.0.jar"},
-		"stdoutFile":    {spec.Output.StdoutFile, filepath.Join(dir, "out-1.10.0.log")},
-		"stderrFile":    {spec.Output.StderrFile, filepath.Join(dir, "err-1.10.0.log")},
 	} {
 		if pair[0] != pair[1] {
 			t.Errorf("%s = %q, want %q", field, pair[0], pair[1])
@@ -205,7 +206,7 @@ func TestSemanticVersionOrdering(t *testing.T) {
 }
 
 // 没有找到匹配文件的配置能被识别出来，重载据此避免用它替换正在运行的实例。
-func TestUnresolvedLatestVersionIsReported(t *testing.T) {
+func TestNewlyUnresolvedVersionIsReported(t *testing.T) {
 	const version = "${LATEST_SEMANTIC_VERSION}"
 	base := t.TempDir()
 	touch(t, base, "app-1.0.0.jar")
@@ -220,11 +221,36 @@ func TestUnresolvedLatestVersionIsReported(t *testing.T) {
 			"    exec: {command: java, environment: {A: plain, B: 'env-" + version + ".cfg'}}\n", "env-" + version + ".cfg"},
 		"shutdown command": {minimalExec + "    shutdown: {command: 'stop-" + version + ".exe'}\n", "stop-" + version + ".exe"},
 		"shutdown args":    {minimalExec + "    shutdown: {command: stop, args: ['x-" + version + ".jar']}\n", "x-" + version + ".jar"},
-		"output":           {minimalExec + "    output: {stdoutFile: 'out-" + version + ".log'}\n", "out-" + version + ".log"},
+		// 输出文件由实例启动时创建，名字里带着原文也不影响启动。
+		"output": {minimalExec + "    output: {redirect: true, stdoutFile: 'out-" + version + ".log'}\n", ""},
 	} {
-		got := mustLoadProcess(t, base, tc.body).UnresolvedLatestVersion()
+		got := mustLoadProcess(t, base, tc.body).NewlyUnresolvedVersion(ProcessSpec{})
 		if (tc.want == "") != (got == "") || !strings.HasSuffix(got, tc.want) {
 			t.Errorf("%s: unresolved = %q, want it to end with %q", name, got, tc.want)
+		}
+	}
+}
+
+// 只看这次变化新造成的：原来就没有解析的配置项不应妨碍重载，也不能掩盖另一项刚刚失效。
+func TestNewlyUnresolvedVersionComparesEachField(t *testing.T) {
+	const jar, conf, other = "app-${LATEST_SEMANTIC_VERSION}.jar", "conf-${LATEST_SEMANTIC_VERSION}.d", "lib-${LATEST_SEMANTIC_VERSION}.jar"
+	spec := func(env string, args ...string) ProcessSpec {
+		return ProcessSpec{Exec: ExecSpec{Command: "java", Args: args, Environment: map[string]string{"CONF": env}}}
+	}
+	for name, tc := range map[string]struct {
+		before, after ProcessSpec
+		want          string
+	}{
+		"all resolved":                     {spec("conf-1.0.0.d", "app-1.0.0.jar"), spec("conf-1.1.0.d", "app-1.1.0.jar"), ""},
+		"one field breaks":                 {spec("conf-1.0.0.d", "app-1.0.0.jar"), spec("conf-1.0.0.d", jar), jar},
+		"another field was already broken": {spec(conf, "app-1.0.0.jar"), spec(conf, jar), jar},
+		"already broken":                   {spec(conf, jar), spec(conf, jar), ""},
+		"already broken, argument moved":   {spec("", jar), spec("", "-v", jar), ""},
+		"already broken, text changed":     {spec("", jar), spec("", other), ""},
+		"resolved again":                   {spec(conf, jar), spec("conf-1.0.0.d", "app-1.0.0.jar"), ""},
+	} {
+		if got := tc.after.NewlyUnresolvedVersion(tc.before); got != tc.want {
+			t.Errorf("%s: %q, want %q", name, got, tc.want)
 		}
 	}
 }

@@ -31,6 +31,7 @@ func TestMain(m *testing.M) {
 		}
 		os.Exit(app.RunController(os.Args[2], true, dir))
 	}
+	lockSettleTimeout = 2 * time.Second
 	os.Exit(m.Run())
 }
 
@@ -68,7 +69,7 @@ func newProduct(t *testing.T) *product {
 	t.Cleanup(func() {
 		captureOutput(t, func() {
 			if runningControllerStatus(p.dir) != nil {
-				RunStopOperation(p.config, true, p.dir, true)
+				RunStopOperation(p.config, false, p.dir, true)
 			}
 		})
 	})
@@ -287,7 +288,7 @@ func TestStopRefusals(t *testing.T) {
 	expect := func(step string, want int, fragments ...string) {
 		t.Helper()
 		var code int
-		stdout, stderr := captureOutput(t, func() { code = RunStopOperation(p.config, true, p.dir, false) })
+		stdout, stderr := captureOutput(t, func() { code = RunStopOperation(p.config, false, p.dir, false) })
 		requireOutput(t, step, code, want, stdout+stderr, fragments...)
 	}
 	expect("no config to clean up with", ExitError, "加载配置失败")

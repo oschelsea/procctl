@@ -5,6 +5,8 @@ package localrpc
 import (
 	"context"
 	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -45,5 +47,16 @@ func TestUnixStaleSocketIsReplaced(t *testing.T) {
 	defer server.Close(ctx)
 	if response, err := Call(ctx, dir, Request{Method: "ping"}); err != nil || !response.OK {
 		t.Fatalf("ping = %+v, %v", response, err)
+	}
+}
+
+// 系统对过长的 socket 路径只报告 invalid argument，要说清原因和办法。
+func TestUnixSocketPathTooLong(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), strings.Repeat("d", 120))
+	if _, err := StartServer(dir, func(context.Context, Request) Response { return Response{} }); err == nil || !strings.Contains(err.Error(), "路径过长") {
+		t.Errorf("StartServer = %v", err)
+	}
+	if _, err := Call(testContext(t, time.Second), dir, Request{Method: "ping"}); err == nil || !strings.Contains(err.Error(), "路径过长") {
+		t.Errorf("Call = %v", err)
 	}
 }

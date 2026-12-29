@@ -2,6 +2,8 @@ package config
 
 import (
 	"math"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -27,6 +29,10 @@ func withHealth(kind HealthType, address string) func(*ProcessSpec) {
 	}
 }
 
+func env(key, value string) func(*ProcessSpec) {
+	return func(p *ProcessSpec) { p.Exec.Environment = map[string]string{key: value} }
+}
+
 func chain(steps ...func(*ProcessSpec)) func(*ProcessSpec) {
 	return func(p *ProcessSpec) {
 		for _, step := range steps {
@@ -45,6 +51,12 @@ func TestValidateSpecsRejectsEachInvalidField(t *testing.T) {
 		want   string
 	}{
 		{"blank name", func(p *ProcessSpec) { p.Name = "  " }, "进程名称不能为空"},
+		{"name with surrounding space", func(p *ProcessSpec) { p.Name = "api " }, `"api " 无效`},
+		{"name like an option", func(p *ProcessSpec) { p.Name = "-api" }, `"-api" 无效`},
+		{"name with a line break", func(p *ProcessSpec) { p.Name = "a\nb" }, `"a\nb" 无效`},
+		{"empty variable name", env("", "1"), "变量名不能为空"},
+		{"variable name with equals", env("A=B", "1"), `"A=B" 不能包含等号`},
+		{"NUL in a variable", env("A", "1\x002"), "变量 A 的值"},
 		{"blank command", func(p *ProcessSpec) { p.Exec.Command = " \t" }, "命令不能为空"},
 		{"empty restart policy", func(p *ProcessSpec) { p.Restart.Policy = "" }, "重启策略无效"},
 		{"restart policy is case sensitive", func(p *ProcessSpec) { p.Restart.Policy = "Always" }, "重启策略无效"},
@@ -102,6 +114,8 @@ func TestValidateSpecsRejectsEachInvalidField(t *testing.T) {
 func TestValidateSpecsAcceptsBoundaryValues(t *testing.T) {
 	cases := map[string]func(*ProcessSpec){
 		"minimal":                    func(*ProcessSpec) {},
+		"name with inner space":      func(p *ProcessSpec) { p.Name = "网关 a-1.b" },
+		"empty variable value":       env("A", ""),
 		"no restarts":                func(p *ProcessSpec) { p.Restart.MaxAttempts = 0 },
 		"constant backoff":           func(p *ProcessSpec) { p.Restart.Multiplier = 1 },
 		"equal initial and max":      func(p *ProcessSpec) { p.Restart.InitialDelay = p.Restart.MaxDelay },
@@ -123,6 +137,67 @@ func TestValidateSpecsAcceptsBoundaryValues(t *testing.T) {
 				t.Fatalf("valid spec was rejected: %v", err)
 			}
 		})
+	}
+}
+
+// 变量名在 Windows 上不区分大小写：两个名称指向同一个变量时，哪个值生效取决于遍历顺序。
+func TestEnvironmentNamesDifferingOnlyInCase(t *testing.T) {
+	environment := map[string]string{"Path": "a", "PATH": "b", "HOME": "c"}
+	if err := validateEnvironment(environment, false); err != nil {
+		t.Errorf("case-sensitive systems: %v", err)
+	}
+	if err := validateEnvironment(environment, true); err == nil || !strings.Contains(err.Error(), "PATH 与 Path") {
+		t.Errorf("case-insensitive systems: %v", err)
+	}
+}
+
+// 输出不会像看上去那样保存的配置要在加载时指出来。
+func TestOutputWarnings(t *testing.T) {
+	output := func(name string, output OutputSpec) ProcessSpec {
+		spec := validSpec(name)
+		spec.Output = output
+		return spec
+	}
+	shared := filepath.Join(t.TempDir(), "shared.log")
+	rotating := OutputSpec{Redirect: true, StdoutFile: shared, MaxSize: 1, MaxBackups: 1}
+	plain := OutputSpec{Redirect: true, StdoutFile: shared}
+	disabled := output("off", OutputSpec{Redirect: true})
+	disabled.Enabled = false
+	for name, tc := range map[string]struct {
+		specs []ProcessSpec
+		want  string // 每条告警中的片段，以 | 分隔
+	}{
+		"defaults":               {[]ProcessSpec{validSpec("a")}, ""},
+		"plain redirect":         {[]ProcessSpec{output("a", plain)}, ""},
+		"disabled process":       {[]ProcessSpec{disabled}, ""},
+		"no file":                {[]ProcessSpec{output("a", OutputSpec{Redirect: true})}, "a 的 output.redirect 为 true"},
+		"file without redirect":  {[]ProcessSpec{output("a", OutputSpec{StdoutFile: "x"})}, "不是 true"},
+		"size without redirect":  {[]ProcessSpec{output("a", OutputSpec{MaxSize: 1})}, "不是 true"},
+		"unused stderr file":     {[]ProcessSpec{output("a", OutputSpec{Redirect: true, StdoutFile: "x", StderrFile: "y", RedirectErrorToStdout: true})}, "stderrFile 不起作用"},
+		"both streams, one file": {[]ProcessSpec{output("a", OutputSpec{Redirect: true, StdoutFile: "x", StderrFile: "x", MaxSize: 1})}, ""},
+		"shared, no archiving":   {[]ProcessSpec{output("a", plain), output("b", plain)}, ""},
+		"shared, first archives": {[]ProcessSpec{output("a", rotating), output("b", plain)}, "a 与 b 写入同一个输出文件"},
+		"shared, last archives":  {[]ProcessSpec{output("a", plain), output("b", rotating)}, "a 与 b 写入同一个输出文件"},
+	} {
+		warnings := outputWarnings(tc.specs)
+		var want []string
+		if tc.want != "" {
+			want = strings.Split(tc.want, "|")
+		}
+		if len(warnings) != len(want) {
+			t.Errorf("%s: warnings = %q", name, warnings)
+			continue
+		}
+		for i := range want {
+			if !strings.Contains(warnings[i], want[i]) {
+				t.Errorf("%s: %q should mention %q", name, warnings[i], want[i])
+			}
+		}
+	}
+	console := output("a", plain)
+	console.Exec.VisibleConsole = true
+	if warnings := outputWarnings([]ProcessSpec{console}); (len(warnings) == 1) != (runtime.GOOS == "windows") {
+		t.Errorf("visible console: %q", warnings)
 	}
 }
 

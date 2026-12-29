@@ -150,6 +150,10 @@ func TestHelperProcess(t *testing.T) {
 	case "spawn_orphan_exit":
 		// 启动一个长驻子进程后以 GO_HELPER_EXIT_CODE 退出（模拟主进程崩溃或启动脚本结束，子进程残留）。
 		// 设置了 GO_HELPER_MARKER_FILE 且该文件已存在时不再重复，而是直接长驻：模拟重启后恢复正常的实例。
+		// GO_HELPER_DELAY 是拉起子进程之前的等待。
+		if delay, err := time.ParseDuration(os.Getenv("GO_HELPER_DELAY")); err == nil {
+			time.Sleep(delay)
+		}
 		if marker := os.Getenv("GO_HELPER_MARKER_FILE"); marker != "" {
 			if _, err := os.Stat(marker); err == nil {
 				time.Sleep(300 * time.Second)
@@ -177,6 +181,16 @@ func TestHelperProcess(t *testing.T) {
 			}
 		}
 		os.Exit(exitCode)
+
+	case "spawn_launcher_exit":
+		// 拉起一个启动器后立即退出；启动器过 GO_HELPER_DELAY 才拉起真正的服务，随后自己也退出。
+		cmd := exec.Command(os.Args[0], "-test.run=TestHelperProcess")
+		cmd.Env = mergeEnvironment(map[string]string{"GO_HELPER_ACTION": "spawn_orphan_exit"})
+		if err := cmd.Start(); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(3)
+		}
+		os.Exit(0)
 
 	default:
 		fmt.Fprintf(os.Stderr, "unknown GO_HELPER_ACTION: %s\n", action)

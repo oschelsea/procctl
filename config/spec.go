@@ -1,16 +1,20 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"maps"
 	"math"
 	"net"
+	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
 
 const CurrentVersion = 2
@@ -137,18 +141,35 @@ func (p ProcessSpec) Equal(other ProcessSpec) bool {
 	return reflect.DeepEqual(p, other)
 }
 
-// UnresolvedLatestVersion 返回仍含有 ${LATEST_SEMANTIC_VERSION} 原文的一项配置；全部已解析时返回空串。
+// unresolvedVersions 返回仍含有 ${LATEST_SEMANTIC_VERSION} 原文的配置项：键是配置项的位置，值是原文。
 // 加载时找不到匹配的文件会保留原文（见 ConfigLoader.resolveLatestIn），指向的是并不存在的路径。
-func (p ProcessSpec) UnresolvedLatestVersion() string {
-	values := []string{p.Exec.Command, p.Exec.WorkingDir, p.Shutdown.Command, p.Output.StdoutFile, p.Output.StderrFile}
-	values = append(values, p.Exec.Args...)
-	values = append(values, p.Shutdown.Args...)
-	for _, key := range slices.Sorted(maps.Keys(p.Exec.Environment)) {
-		values = append(values, p.Exec.Environment[key])
+// 输出文件不算在内：它们由实例启动时创建，名字里带着原文也不影响启动。
+func (p ProcessSpec) unresolvedVersions() map[string]string {
+	values := map[string]string{
+		"exec.command": p.Exec.Command, "exec.workingDirectory": p.Exec.WorkingDir, "shutdown.command": p.Shutdown.Command,
 	}
-	for _, value := range values {
-		if strings.Contains(value, "${"+LatestSemanticVersion) {
-			return value
+	for i, arg := range p.Exec.Args {
+		values[fmt.Sprintf("exec.args[%d]", i)] = arg
+	}
+	for i, arg := range p.Shutdown.Args {
+		values[fmt.Sprintf("shutdown.args[%d]", i)] = arg
+	}
+	for key, value := range p.Exec.Environment {
+		values["exec.environment."+key] = value
+	}
+	maps.DeleteFunc(values, func(_, value string) bool { return !strings.Contains(value, "${"+LatestSemanticVersion) })
+	return values
+}
+
+// NewlyUnresolvedVersion 返回一项在 previous 中已解析、而现在仍是 ${LATEST_SEMANTIC_VERSION} 原文的配置；没有时返回空串。
+// previous 中同一位置本来就没有解析，或同样的原文已经存在的，不是这次变化造成的。
+func (p ProcessSpec) NewlyUnresolvedVersion(previous ProcessSpec) string {
+	before := previous.unresolvedVersions()
+	known := slices.Collect(maps.Values(before))
+	now := p.unresolvedVersions()
+	for _, field := range slices.Sorted(maps.Keys(now)) {
+		if _, sameField := before[field]; !sameField && !slices.Contains(known, now[field]) {
+			return now[field]
 		}
 	}
 	return ""
@@ -174,11 +195,18 @@ func validateSpecs(specs []ProcessSpec) error {
 		if strings.TrimSpace(p.Name) == "" {
 			return fmt.Errorf("进程名称不能为空")
 		}
+		// 这样的名称在命令行和交互命令中写不出来，对应的进程无法单独启停。
+		if p.Name != strings.TrimSpace(p.Name) || strings.HasPrefix(p.Name, "-") || strings.ContainsFunc(p.Name, unicode.IsControl) {
+			return fmt.Errorf("进程名称 %q 无效：首尾不能有空白，不能以 - 开头，不能包含控制字符", p.Name)
+		}
 		if _, exists := byName[p.Name]; exists {
 			return fmt.Errorf("进程名称重复: %s", p.Name)
 		}
 		if strings.TrimSpace(p.Exec.Command) == "" {
 			return fmt.Errorf("进程 %s 的命令不能为空", p.Name)
+		}
+		if err := validateEnvironment(p.Exec.Environment, runtime.GOOS == "windows"); err != nil {
+			return fmt.Errorf("进程 %s 的环境变量配置无效: %w", p.Name, err)
 		}
 		switch p.Restart.Policy {
 		case RestartNever, RestartOnFailure, RestartAlways:
@@ -254,6 +282,82 @@ func validateSpecs(specs []ProcessSpec) error {
 		return fmt.Errorf("检测到进程循环依赖: %s", strings.Join(cycle, " -> "))
 	}
 	return nil
+}
+
+// validateEnvironment 拒绝传给进程后会失效或变成另一个变量的配置。
+// ignoreCase 表示变量名不区分大小写（Windows）：仅大小写不同的两个名称实际是同一个变量，哪个值生效并不确定。
+func validateEnvironment(environment map[string]string, ignoreCase bool) error {
+	seen := make(map[string]string, len(environment))
+	for _, key := range slices.Sorted(maps.Keys(environment)) {
+		if strings.TrimSpace(key) == "" {
+			return errors.New("变量名不能为空")
+		}
+		if strings.ContainsAny(key, "=\x00") {
+			return fmt.Errorf("变量名 %q 不能包含等号或 NUL", key)
+		}
+		if strings.Contains(environment[key], "\x00") {
+			return fmt.Errorf("变量 %s 的值不能包含 NUL", key)
+		}
+		if ignoreCase {
+			folded := strings.ToUpper(key)
+			if previous, ok := seen[folded]; ok {
+				return fmt.Errorf("变量名 %s 与 %s 仅大小写不同，在 Windows 上是同一个变量", previous, key)
+			}
+			seen[folded] = key
+		}
+	}
+	return nil
+}
+
+// outputWarnings 找出不影响启动、但输出不会像看上去那样保存的配置。它们一般要到查日志时才会被发现。
+func outputWarnings(specs []ProcessSpec) []string {
+	var warnings []string
+	warn := func(format string, args ...any) { warnings = append(warnings, fmt.Sprintf(format, args...)) }
+	type user struct {
+		name    string
+		rotates bool
+	}
+	users := map[string]user{}
+	for _, p := range specs {
+		if !p.Enabled {
+			continue
+		}
+		output := p.Output
+		switch {
+		case !output.Redirect:
+			if output.StdoutFile != "" || output.StderrFile != "" || output.MaxSize > 0 {
+				warn("进程 %s 配置了输出文件或 maxSize，但 output.redirect 不是 true，输出不会保存", p.Name)
+			}
+			continue
+		case p.Exec.VisibleConsole && runtime.GOOS == "windows":
+			warn("进程 %s 使用可见控制台，输出显示在它自己的窗口中，output 的重定向不起作用", p.Name)
+			continue
+		case output.StdoutFile == "" && output.StderrFile == "":
+			warn("进程 %s 的 output.redirect 为 true，但没有配置 stdoutFile 或 stderrFile，输出会被丢弃", p.Name)
+			continue
+		case output.RedirectErrorToStdout && output.StderrFile != "":
+			warn("进程 %s 的 output.redirectErrorToStdout 为 true，stderrFile 不起作用", p.Name)
+		}
+		files := []string{output.StdoutFile}
+		if !output.RedirectErrorToStdout {
+			files = append(files, output.StderrFile)
+		}
+		for _, file := range files {
+			if file == "" {
+				continue
+			}
+			key := filepath.Clean(file)
+			if runtime.GOOS == "windows" {
+				key = strings.ToLower(key)
+			}
+			if other, ok := users[key]; !ok {
+				users[key] = user{p.Name, output.MaxSize > 0}
+			} else if other.name != p.Name && (other.rotates || output.MaxSize > 0) {
+				warn("进程 %s 与 %s 写入同一个输出文件 %s：归档时另一个进程仍占用它，在 Windows 上会失败，在其他系统上另一个进程会继续写入归档", other.name, p.Name, file)
+			}
+		}
+	}
+	return warnings
 }
 
 // ValidateSpecs 校验调用方直接构造的运行时配置。

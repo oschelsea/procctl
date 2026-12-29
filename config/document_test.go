@@ -49,7 +49,7 @@ func TestLoadExplainsVersionProblems(t *testing.T) {
 		"older":       {"version: 1\n" + processes, "不支持的配置版本: 1"},
 		"newer":       {"version: 3\n" + processes, "不支持的配置版本: 3"},
 		"list as top": {"- version: 2\n", "缺少 version"},
-		"duplicated":  {"version: 2\nversion: 2\n" + processes, "version"},
+		"duplicated":  {"version: 2\nversion: 2\n" + processes, "already defined at line 1"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := NewConfigLoader().loadConfigAt(tc.content, t.TempDir())

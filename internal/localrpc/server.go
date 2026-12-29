@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"os"
+	"slices"
 	"sync"
 	"time"
 )
@@ -33,6 +35,33 @@ type Server struct {
 	workers     sync.WaitGroup
 	cleanup     func()
 	cleanupOnce sync.Once
+
+	// reading 是还没收到完整请求的连接。关闭时直接断开它们，不必等到 requestReadTimeout。
+	mu      sync.Mutex
+	closing bool
+	reading map[net.Conn]struct{}
+}
+
+// setReading 登记连接是否仍在等待请求；服务已开始关闭时返回 false，此时不应再处理该连接。
+func (s *Server) setReading(conn net.Conn, reading bool) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if reading {
+		s.reading[conn] = struct{}{}
+	} else {
+		delete(s.reading, conn)
+	}
+	return !s.closing
+}
+
+func (s *Server) closeIdleConnections() {
+	s.mu.Lock()
+	s.closing = true
+	idle := slices.Collect(maps.Keys(s.reading))
+	s.mu.Unlock()
+	for _, conn := range idle {
+		_ = conn.Close()
+	}
 }
 
 func StartServer(dataDir string, handler Handler) (*Server, error) {
@@ -47,7 +76,7 @@ func StartServer(dataDir string, handler Handler) (*Server, error) {
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	server := &Server{listener: listener, handler: handler, cancel: cancel, done: make(chan struct{}), cleanup: cleanup}
+	server := &Server{listener: listener, handler: handler, cancel: cancel, done: make(chan struct{}), cleanup: cleanup, reading: map[net.Conn]struct{}{}}
 	go server.serve(ctx)
 	return server, nil
 }
@@ -75,6 +104,10 @@ func (s *Server) serve(ctx context.Context) {
 		go func() {
 			defer s.workers.Done()
 			defer conn.Close()
+			defer s.setReading(conn, false)
+			if !s.setReading(conn, true) {
+				return
+			}
 			_ = conn.SetDeadline(time.Now().Add(requestReadTimeout))
 			var request Request
 			decoder := json.NewDecoder(io.LimitReader(conn, maxRPCRequestBytes))
@@ -84,6 +117,9 @@ func (s *Server) serve(ctx context.Context) {
 			}
 			if request.Version != ProtocolVersion {
 				_ = json.NewEncoder(conn).Encode(ErrorResponse(fmt.Errorf("不支持的 RPC 版本: %d", request.Version)))
+				return
+			}
+			if !s.setReading(conn, false) {
 				return
 			}
 			// 连接时限必须晚于处理时限：处理因超时返回后，仍要把各进程的结果写回客户端。
@@ -101,6 +137,7 @@ func (s *Server) Close(ctx context.Context) error {
 	defer s.runCleanup()
 	s.cancel()
 	_ = s.listener.Close()
+	s.closeIdleConnections()
 	select {
 	case <-s.done:
 	case <-ctx.Done():

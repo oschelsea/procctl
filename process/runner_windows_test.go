@@ -4,9 +4,12 @@ package process
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -130,13 +133,109 @@ func TestTreeMemberIdentityIncludesCreateTime(t *testing.T) {
 }
 
 // 后台守护进程没有控制台：辅助命令必须带 CREATE_NO_WINDOW，否则系统会为它新建控制台窗口。
-func TestHideHelperWindowSuppressesConsole(t *testing.T) {
+func TestPrepareHelperCommandSuppressesConsole(t *testing.T) {
 	cmd := exec.Command("cmd", "/c", "exit", "0")
-	hideHelperWindow(cmd)
+	prepareHelperCommand(cmd)
 	if cmd.SysProcAttr == nil || !cmd.SysProcAttr.HideWindow || cmd.SysProcAttr.CreationFlags&createNoWindow == 0 {
 		t.Fatalf("helper command would open a console window: %+v", cmd.SysProcAttr)
 	}
 	if err := cmd.Run(); err != nil {
 		t.Fatalf("helper command failed to run without a console window: %v", err)
+	}
+}
+
+// writeForwarder 写出把参数原样转交给本测试程序的批处理，与 npm 等生成的 .cmd 相同。
+func writeForwarder(t *testing.T, path string) {
+	t.Helper()
+	script := "@echo off\r\n\"" + helperExe(t) + "\" -test.run=TestIOHelperProcess -- %*\r\nexit /b %ERRORLEVEL%\r\n"
+	if err := os.WriteFile(path, []byte(script), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func readReport(t *testing.T, path string) ioReport {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("the program did not run: %v", err)
+	}
+	var report ioReport
+	if err := json.Unmarshal(data, &report); err != nil {
+		t.Fatal(err)
+	}
+	return report
+}
+
+// 批处理由 cmd 执行，参数中的特殊字符会被它再解释一遍：& 变成另一条命令，%NAME% 被展开，^ 丢失。
+// 配置里写的是什么，脚本转交给程序的就应该是什么。
+func TestBatchArgumentsAreNotInterpretedByCmd(t *testing.T) {
+	t.Setenv("PROCCTL_PROBE", "expanded")
+	for name, args := range map[string][]string{
+		"plain":              {"start", "--port=8080", "a b", `C:\dir\`},
+		"separator":          {"http://127.0.0.1/stop?a=1&token=x", "after"},
+		"injected command":   {"x&echo injected>injected.txt"},
+		"variable":           {"%PROCCTL_PROBE%", "100%", "%d-%m"},
+		"escape":             {"^start", "a^b", "a^^b"},
+		"redirection":        {"<in", ">injected.txt", "a|b"},
+		"quotes":             {`say "a&b"`, `"&"`},
+		"trailing backslash": {`C:\my data\`, "a&b", "last"},
+		"backslash percent":  {`C:\%PROCCTL_PROBE%\`, "last"},
+		"empty":              {"", "a&b", ""},
+		"unicode":            {"中文&参数", "空 格"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			spec, report := ioSpec(t, "dump")
+			dir := filepath.Join(t.TempDir(), "a & b 100%") // 脚本所在目录同样可能带特殊字符
+			if err := os.Mkdir(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			writeForwarder(t, filepath.Join(dir, "tool.cmd"))
+			// 省略扩展名、从 PATH 中找到，与命令写成 npm 时相同。
+			t.Setenv("PATH", dir+";"+os.Getenv("PATH"))
+			spec.Exec.Command, spec.Exec.Args = "tool", args
+			spec.Exec.Environment["GO_IO_EXIT"] = "7"
+			if exit := startIO(t, spec).Wait(); exit.Code != 7 {
+				t.Errorf("exit = %+v", exit)
+			}
+			if got := readReport(t, report).Args; !slices.Equal(got, args) {
+				t.Errorf("start: args = %q, want %q", got, args)
+			}
+
+			requireNoError(t, os.Remove(report))
+			spec.Shutdown.Command, spec.Shutdown.Args = filepath.Join(dir, "tool"), args
+			if !runShutdownCommand(testCtx(t, 20*time.Second), spec) {
+				t.Error("the shutdown command did not run")
+			}
+			if got := readReport(t, report).Args; !slices.Equal(got, args) {
+				t.Errorf("shutdown: args = %q, want %q", got, args)
+			}
+			if _, err := os.Stat(filepath.Join(spec.Exec.WorkingDir, "injected.txt")); err == nil {
+				t.Error("an argument was executed as a command")
+			}
+		})
+	}
+}
+
+// 省略扩展名时也要认出批处理：start 直接运行它用的是 cmd /K，脚本结束后窗口不关，永远等不到退出。
+func TestLaunchesBatch(t *testing.T) {
+	dir, onPath := t.TempDir(), t.TempDir()
+	for _, path := range []string{filepath.Join(dir, "local.bat"), filepath.Join(onPath, "tool.cmd"), filepath.Join(onPath, "app.exe"),
+		filepath.Join(dir, "both.exe"), filepath.Join(onPath, "both.cmd")} {
+		requireNoError(t, os.WriteFile(path, nil, 0o644))
+	}
+	t.Setenv("PATH", onPath)
+	t.Setenv("PATHEXT", ".COM;.EXE;.BAT;.CMD")
+	for command, want := range map[string]bool{
+		"local": true, "local.bat": true, "tool": true, "TOOL.CMD": true, "missing.cmd": true, filepath.Join(onPath, "tool"): true,
+		"app": false, "app.exe": false, "missing": false, "both": false, filepath.Join(onPath, "app"): false,
+	} {
+		spec := fakeSpec("web")
+		spec.Exec = config.ExecSpec{Command: command, WorkingDir: dir, VisibleConsole: true}
+		if got := launchesBatch(spec); got != want {
+			t.Errorf("launchesBatch(%q) = %v, want %v", command, got, want)
+		}
+		if got := slices.Contains(buildSpecCommand(spec), "call"); got != want {
+			t.Errorf("buildSpecCommand(%q) uses call = %v, want %v", command, got, want)
+		}
 	}
 }

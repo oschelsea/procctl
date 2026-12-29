@@ -332,3 +332,84 @@ func TestControllerShutdownTerminatesLeftovers(t *testing.T) {
 		})
 	}
 }
+
+// 主进程退出时登记到的可能只是启动器，它随后才拉起真正的服务再退出。停止时必须找到这个服务，
+// 而不是看到登记的成员都已退出就报告成功。
+func TestStopFindsServiceLaunchedAfterRecording(t *testing.T) {
+	spec, pidFile := orphanSpec(t, "launcher")
+	spec.Exec.Environment["GO_HELPER_ACTION"] = "spawn_launcher_exit"
+	spec.Exec.Environment["GO_HELPER_DELAY"] = "700ms"
+	registry := NewPidRegistry(filepath.Join(t.TempDir(), "pids.json"))
+	s := NewProcessSupervisor(spec, nil, nil, registry)
+	t.Cleanup(func() { _ = s.Close(testCtx(t, 20*time.Second)) })
+	requireNoError(t, s.Start(testCtx(t, 20*time.Second)))
+	waitSnapshot(t, s, 10*time.Second, inPhase(PhaseStopped))
+	record, ok := registry.Get(spec.Name)
+	if !ok || len(record.Leftovers) == 0 {
+		t.Fatalf("test setup: the launcher should be recorded: %+v, %v", record, ok)
+	}
+	service := waitReportedPid(t, pidFile)
+	for _, launcher := range record.Leftovers {
+		if launcher.Pid == service {
+			t.Skip("机器过慢：登记时服务已经启动")
+		}
+	}
+	time.Sleep(200 * time.Millisecond) // 等启动器退出
+	requireNoError(t, s.Stop(testCtx(t, 20*time.Second)))
+	if model.IsPidAlive(service) {
+		t.Errorf("service %d is still running after stop", service)
+	}
+	if record, ok := registry.Get(spec.Name); ok {
+		t.Errorf("registry after stop = %+v", record)
+	}
+}
+
+// 残留进程按 shutdown.timeout 优雅停止，可能长达数分钟；关闭预算用完时必须能立即改为强制终止，
+// 不能让控制器在它们还在运行时就退出。
+func TestCloseInterruptsGracefulStopOfLeftovers(t *testing.T) {
+	spec, pidFile := orphanSpec(t, "slow-leftover")
+	spec.Exec.Environment["GO_HELPER_EXIT_CODE"] = "0"
+	// 关闭命令什么也不做就结束，随后按 shutdown.timeout 等残留进程自行退出。
+	spec.Shutdown = config.ShutdownSpec{Command: helperExe(t), Args: []string{"-test.run=^$"}, Timeout: 5 * time.Minute}
+	s := NewProcessSupervisor(spec, nil, nil, nil)
+	child := exitedWrapper(t, testCtx(t, 20*time.Second), s, pidFile)
+	stopped := make(chan error, 1)
+	go func() { stopped <- s.Stop(testCtx(t, time.Minute)) }()
+	waitSnapshot(t, s, 10*time.Second, inPhase(PhaseStopping))
+	started := time.Now()
+	expired, cancel := context.WithCancel(context.Background())
+	cancel()
+	requireNoError(t, s.Close(expired))
+	if !waitPidGone(child, 2*time.Second) {
+		t.Errorf("leftover %d survived close", child)
+	}
+	if elapsed := time.Since(started); elapsed > 20*time.Second {
+		t.Errorf("close took %s", elapsed)
+	}
+	select {
+	case <-stopped:
+	case <-time.After(10 * time.Second):
+		t.Error("the pending stop never returned")
+	}
+}
+
+// 关闭命令常是脚本，由它调用的客户端发出请求。命令超时后要连同它启动的进程一起终止。
+func TestTimedOutShutdownCommandIsTerminatedAsTree(t *testing.T) {
+	spec, pidFile := orphanSpec(t, "slow-command")
+	spec.Exec.Environment["GO_HELPER_ACTION"] = "spawn_child" // 关闭命令与受管进程使用相同的环境变量
+	spec.Shutdown.Command, spec.Shutdown.Args = helperExe(t), []string{"-test.run=TestHelperProcess"}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	finished := make(chan bool, 1)
+	go func() { finished <- runShutdownCommand(ctx, spec) }()
+	child := waitReportedPid(t, pidFile)
+	cancel()
+	select {
+	case <-finished:
+	case <-time.After(10 * time.Second):
+		t.Fatal("runShutdownCommand did not return")
+	}
+	if !waitPidGone(child, 5*time.Second) {
+		t.Errorf("client %d started by the shutdown command is still running", child)
+	}
+}

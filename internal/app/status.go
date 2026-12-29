@@ -123,10 +123,11 @@ func (w *StatusWriter) Stop() {
 }
 
 func (w *StatusWriter) WriteNow() {
-	w.mu.Lock()
-	state := w.state
-	w.mu.Unlock()
-	w.write(w.snapshot(state))
+	// 必须在取得写入权之后再取快照：先取的旧快照若排在后面写入，会把刚写出的 STOPPING 又改回 RUNNING，
+	// 外部命令就会把正在关闭的控制器当作失去响应。
+	w.ioMu.Lock()
+	defer w.ioMu.Unlock()
+	w.write(w.Snapshot())
 }
 
 func (w *StatusWriter) Snapshot() *ControllerStatus {
@@ -141,7 +142,7 @@ func (w *StatusWriter) WriteFinal() {
 	w.mu.Lock()
 	w.state = "STOPPED"
 	w.mu.Unlock()
-	w.write(w.snapshot("STOPPED"))
+	w.WriteNow()
 }
 
 func (w *StatusWriter) snapshot(state string) *ControllerStatus {
@@ -175,9 +176,8 @@ func (w *StatusWriter) snapshot(state string) *ControllerStatus {
 	}
 }
 
+// write 写出 st。调用方须持有 ioMu。
 func (w *StatusWriter) write(st *ControllerStatus) {
-	w.ioMu.Lock()
-	defer w.ioMu.Unlock()
 	data, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {
 		slog.Warn("序列化状态文件失败", "err", err)

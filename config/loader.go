@@ -15,6 +15,8 @@ import (
 // ConfigLoader YAML 配置文件加载器。
 type ConfigLoader struct {
 	placeholder *PlaceholderResolver
+	// blank 是由占位符解析得到的空值节点（空串、null、~），供引用它们的别名使用，见 resolveNodePlaceholders。
+	blank map[*yaml.Node]bool
 }
 
 // NewConfigLoader 创建配置加载器。
@@ -54,6 +56,7 @@ func (l *ConfigLoader) loadConfigAt(yamlContent, baseDir string) (*ControllerCon
 	if err := rejectExtraDocuments(decoder); err != nil {
 		return nil, err
 	}
+	l.blank = map[*yaml.Node]bool{}
 	if err := l.resolveNodePlaceholders(root.Content[0]); err != nil {
 		return nil, err
 	}
@@ -119,18 +122,36 @@ func (l *ConfigLoader) resolveNodePlaceholders(node *yaml.Node) error {
 			if node.Style&(yaml.SingleQuotedStyle|yaml.DoubleQuotedStyle|yaml.LiteralStyle|yaml.FoldedStyle|yaml.TaggedStyle) == 0 {
 				node.Tag = ""
 			}
+			if resolved == "" || node.ShortTag() == "!!null" {
+				l.blank[node] = true
+			}
 		}
 	case yaml.MappingNode, yaml.SequenceNode:
-		for _, child := range node.Content {
-			hadPlaceholder := child.Kind == yaml.ScalarNode && strings.Contains(child.Value, "${")
+		for i, child := range node.Content {
 			if err := l.resolveNodePlaceholders(child); err != nil {
 				return err
 			}
-			// 列表中的占位符解析为空串（或 null、~）时仍是一个元素：解码器会丢弃列表里的空值，
-			// 使后面的参数整体前移。映射中的值不受影响，解析为空仍表示“未配置”，取默认值。
-			if node.Kind == yaml.SequenceNode && hadPlaceholder && child.ShortTag() == "!!null" {
-				child.Tag = "!!str"
+			// 别名可能引用别处的占位符，而同一个空值在列表和映射中含义不同，因此替换引用处的节点，不改动原节点。
+			target := child
+			if child.Kind == yaml.AliasNode {
+				target = child.Alias
 			}
+			if !l.blank[target] {
+				continue
+			}
+			replacement := &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: target.Value, Line: child.Line, Column: child.Column}
+			switch {
+			case node.Kind == yaml.SequenceNode:
+				// 列表中的占位符解析为空串（或 null、~）时仍是一个元素：解码器会丢弃列表里的空值，
+				// 使后面的参数整体前移。直接写在列表里的空值不是占位符，解码时报错（见 unknownFieldChecker）。
+			case i%2 == 1 && target.Value == "":
+				// 映射的值解析为空表示“未配置”，取默认值；带不带引号都一样，
+				// 否则 timeout: "${TIMEOUT:}" 会因为空串不是有效时长而使整份配置无法加载。
+				replacement.Tag = "!!null"
+			default:
+				continue
+			}
+			node.Content[i] = replacement
 		}
 	}
 	// 别名节点指向的目标节点会在其锚点位置被解析，无需重复处理

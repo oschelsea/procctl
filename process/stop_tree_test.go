@@ -296,8 +296,9 @@ func TestStopReportsSurvivingLeftovers(t *testing.T) {
 			if record, ok := registry.Get("tree"); !ok || len(record.Leftovers) != 1 {
 				t.Errorf("record = %+v, %v", record, ok)
 			}
-			s.rootCtx = context.Background()
+			s.rootCtx, s.loopDone = context.Background(), make(chan struct{})
 			s.handleStop(stopRequest{reply: stopped})
+			s.handleLeftoversReaped((<-s.mailbox).(leftoversReapedEvent))
 			if err := <-stopped; err != nil || model.IsPidAlive(survivor.pid) {
 				t.Errorf("second stop = %v, survivor alive = %v", err, model.IsPidAlive(survivor.pid))
 			}

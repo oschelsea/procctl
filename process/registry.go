@@ -7,12 +7,9 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
-	"runtime"
 	"sort"
 	"sync"
 	"time"
-
-	gopsprocess "github.com/shirou/gopsutil/v4/process"
 
 	"procctl/config"
 	"procctl/internal/atomicfile"
@@ -23,8 +20,7 @@ type PidRecord struct {
 	Name      string    `json:"name"`
 	Pid       int       `json:"pid"`
 	StartedAt time.Time `json:"startedAt"`
-	// CreateTime 登记时由操作系统报告的进程创建时间（毫秒时间戳），与 PID 一起构成进程身份：
-	// PID 会被系统复用，而同一 PID 上创建时间也相同的只可能是当初登记的那个进程。
+	// CreateTime 登记时的进程创建时间，与 PID 一起构成进程身份（见 processCreateTime）。
 	// 0 表示登记时未能读取，或记录由不含该字段的旧版本写入。
 	CreateTime         int64  `json:"createTime,omitempty"`
 	Generation         uint64 `json:"generation,omitempty"`
@@ -114,37 +110,6 @@ func (r *PidRegistry) RecordLeftovers(name string, members []treeMember) {
 	}
 	r.records[name] = PidRecord{Name: name, StartedAt: time.Now(), ControllerInstance: r.instanceID, Leftovers: leftovers}
 	r.saveLocked()
-}
-
-// processCreateTime 返回操作系统报告的进程创建时间（毫秒时间戳）；进程不存在或无法读取时返回 0。
-func processCreateTime(pid int) int64 {
-	if pid <= 0 {
-		return 0
-	}
-	proc, err := gopsprocess.NewProcess(int32(pid))
-	if err != nil {
-		return 0
-	}
-	createTime, err := proc.CreateTime()
-	if err != nil || createTime <= 0 {
-		return 0
-	}
-	return createTime
-}
-
-// sameCreateTime 判断登记的创建时间与当前读取到的是否属于同一个进程。
-// Windows、macOS 等平台的创建时间在进程生命周期内固定不变，要求完全一致；
-// Linux 的创建时间由“系统启动时刻 + 启动后的时钟滴答”换算，而启动时刻是按当前系统时钟
-// 反推并取整到秒的，同一个进程前后两次读取可能相差 1 秒，因此保留 2 秒容差。
-func sameCreateTime(recorded, actual int64) bool {
-	delta := recorded - actual
-	if delta < 0 {
-		delta = -delta
-	}
-	if runtime.GOOS == "linux" {
-		return delta <= 2000
-	}
-	return delta == 0
 }
 
 func newInstanceID() string {

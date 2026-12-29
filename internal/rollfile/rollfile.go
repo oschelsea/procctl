@@ -59,11 +59,15 @@ func Rotate(path string, maxBackups int) error {
 	}
 }
 
-// push 让 source 成为 path 的第 1 个归档。只后移到第一个空位为止；没有空位时最旧的一个被覆盖。
+// push 让 source 成为 path 的第 1 个归档。只后移到第一个空位为止；没有空位时淘汰最旧的一个。
 func push(source, path string, maxBackups int) error {
 	vacant := 1
 	for vacant < maxBackups && exists(ArchiveName(path, vacant)) {
 		vacant++
+	}
+	// 先删除再后移，不靠改名覆盖：Windows 上目标文件只读或正被读取时不能被改名覆盖，却可以删除。
+	if err := os.Remove(ArchiveName(path, vacant)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
 	}
 	for index := vacant - 1; index >= 1; index-- {
 		if err := os.Rename(ArchiveName(path, index), ArchiveName(path, index+1)); err != nil {

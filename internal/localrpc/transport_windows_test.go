@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -282,5 +283,82 @@ func TestPipeReadSurvivesStackGrowth(t *testing.T) {
 				t.Fatalf("stack depth %d/%d: read %s", outer, inner, got)
 			}
 		}
+	}
+}
+
+// 管道名可由数据目录推算，控制器未运行时本机其他用户能抢先创建它。应答会决定 restart 启动什么，
+// 因此只接受可能是控制器运行身份的创建者。
+func TestDialRejectsPipeOfAnotherUser(t *testing.T) {
+	called := false
+	dir := serve(t, func(context.Context, Request) Response { called = true; return Response{OK: true} })
+	guests, err := windows.CreateWellKnownSid(windows.WinBuiltinGuestsSid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	previous := pipeOwner
+	defer func() { pipeOwner = previous }()
+	for name, tc := range map[string]struct {
+		owner *windows.SID
+		err   error
+	}{"another user": {guests, nil}, "unknown": {nil, nil}, "unreadable": {nil, windows.ERROR_ACCESS_DENIED}} {
+		pipeOwner = func(windows.Handle) (*windows.SID, error) { return tc.owner, tc.err }
+		if response, err := Call(testContext(t, 5*time.Second), dir, Request{Method: "status"}); err == nil || !strings.Contains(err.Error(), "拒绝连接") {
+			t.Errorf("%s: response = %+v, %v", name, response, err)
+		}
+	}
+	if called {
+		t.Error("a request was sent to an untrusted server")
+	}
+	pipeOwner = previous
+	if response, err := Call(testContext(t, 5*time.Second), dir, Request{Method: "status"}); err != nil || !response.OK {
+		t.Errorf("own pipe: %+v, %v", response, err)
+	}
+}
+
+func TestTrustedPipeOwner(t *testing.T) {
+	sid := func(text string) *windows.SID {
+		t.Helper()
+		value, err := windows.StringToSid(text)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return value
+	}
+	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const installer = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464" // TrustedInstaller，系统目录的所有者
+	data := t.TempDir()
+	for _, tc := range []struct {
+		name  string
+		owner *windows.SID
+		dir   string
+		want  bool
+	}{
+		{"system", sid("S-1-5-18"), data, true},
+		{"administrators", sid("S-1-5-32-544"), data, true},
+		{"current user", user.User.Sid, filepath.Join(data, "missing"), true},
+		{"guests", sid("S-1-5-32-546"), data, false},
+		{"everyone", sid("S-1-1-0"), data, false},
+		{"another account", sid(installer), data, false},
+		{"owner of the data directory", sid(installer), os.Getenv("SystemRoot"), true},
+	} {
+		if got := trustedPipeOwner(tc.owner, tc.dir); got != tc.want {
+			t.Errorf("%s: trusted = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// 经由目录联接访问同一个产品时连接的必须是同一个控制器：实例锁认的是文件本身，管道名若不同，
+// 就会看到控制器在运行却没有响应。
+func TestPipePathFollowsJunctions(t *testing.T) {
+	dir := serve(t, func(context.Context, Request) Response { return Response{OK: true} })
+	link := filepath.Join(t.TempDir(), "link")
+	if output, err := exec.Command("cmd", "/c", "mklink", "/J", link, dir).CombinedOutput(); err != nil {
+		t.Skipf("无法创建目录联接: %v %s", err, output)
+	}
+	if response, err := Call(testContext(t, 5*time.Second), link, Request{Method: "ping"}); err != nil || !response.OK {
+		t.Errorf("through a junction: %+v, %v", response, err)
 	}
 }

@@ -160,6 +160,18 @@ func TestRepositoryExampleConfigLoads(t *testing.T) {
 	if cfg.Version != CurrentVersion || len(cfg.Specs) == 0 {
 		t.Fatalf("unexpected example config: version=%d specs=%d", cfg.Version, len(cfg.Specs))
 	}
+	// 示例要能照着 README 在各平台直接运行：每条命令都由文档中的构建命令产生。
+	readme, err := os.ReadFile(filepath.Join("..", "README.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	quickStart, _, _ := strings.Cut(string(readme), "## 配置")
+	for _, spec := range cfg.Specs {
+		output := "-o example/" + strings.TrimSuffix(filepath.Base(filepath.FromSlash(spec.Exec.Command)), ".exe") + ".exe "
+		if !strings.HasSuffix(spec.Exec.Command, ".exe") || strings.Count(quickStart, output) != 1 {
+			t.Errorf("README does not build %s exactly once with %q", spec.Exec.Command, output)
+		}
+	}
 }
 
 func TestWorkingDirectoryLatestSemanticVersionAndAbsoluteCommand(t *testing.T) {

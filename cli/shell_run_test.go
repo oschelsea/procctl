@@ -157,6 +157,25 @@ func TestShellExitCommands(t *testing.T) {
 	runShell(t, NewShell(newShellTestController(t, "api")), "")
 }
 
+// 对全部进程生效的命令后面多写了内容，多半是想操作某一个进程：指出来，不执行。
+func TestShellRejectsArgumentsOfWholeControllerCommands(t *testing.T) {
+	controller := newShellTestController(t, "api")
+	shell := NewShell(controller)
+	shell.SetReloader(func(context.Context) ([]process.ReloadResult, error) {
+		t.Error("reload was executed")
+		return nil, nil
+	})
+	requireInOrder(t, runShell(t, shell, "start api\nstop-all api\nreload other.yml\nstatus api\n"),
+		"启动 api 成功", "stop-all 不接受参数: api", "reload 不接受参数: other.yml", "status=RUNNING")
+}
+
+// 误粘贴的超长文本只是一条无法识别的命令，不能让 Shell（以及控制器和全部进程）退出。
+// 没有换行结尾的最后一行同样执行。
+func TestShellSurvivesOverlongLine(t *testing.T) {
+	output := runShell(t, NewShell(newShellTestController(t, "api")), strings.Repeat("x", 200_000)+"\nstatus api\nstatus ghost")
+	requireInOrder(t, output, "未知命令", "status=STOPPED", "进程不存在: ghost")
+}
+
 func TestShellReload(t *testing.T) {
 	shell := NewShell(newShellTestController(t, "api"))
 	calls := 0

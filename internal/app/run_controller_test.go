@@ -220,14 +220,84 @@ func TestStartupTerminatesLeftoverInstance(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer rt.DoShutdown()
+	rt.StartProcesses()
+	rt.StartProcesses()
 	if !waitProcessGone(pid) {
 		t.Fatal("leftover instance survived startup")
 	}
-	rt.StartProcesses()
-	rt.StartProcesses()
 	if got := runningPids(t, rt)["web"]; got == pid {
 		t.Fatal("the leftover was adopted instead of replaced")
 	}
+}
+
+// 清理遗留进程可能要等到它们的 shutdown.timeout 用尽。期间 RPC 必须可用：能看到控制器正在启动，也能让它停下来；
+// 但在清理结束之前不能启动任何进程，否则新实例会与遗留实例同时运行。
+func TestRPCIsAvailableDuringLeftoverCleanup(t *testing.T) {
+	newRuntime := func(t *testing.T) (*ControllerRuntime, string, chan struct{}, chan struct{}) {
+		dir := t.TempDir()
+		configPath := filepath.Join(t.TempDir(), "processes.yml")
+		writeReloadConfig(t, configPath, reloadTestProcess{name: "web", revision: "1"})
+		rt, err := NewControllerRuntime(configPath, dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cleaning, finish := make(chan struct{}), make(chan struct{})
+		rt.cleanLeftovers = func() { close(cleaning); <-finish }
+		t.Cleanup(rt.DoShutdown)
+		if err := rt.StartRPC(dir); err != nil {
+			t.Fatal(err)
+		}
+		return rt, dir, cleaning, finish
+	}
+	t.Run("start waits", func(t *testing.T) {
+		rt, dir, cleaning, finish := newRuntime(t)
+		// 在编排开始之前到达的请求同样要等清理结束。
+		started := make(chan localrpc.Response, 1)
+		go func() {
+			response, _ := callRPC(t, dir, localrpc.Request{Method: "start", Name: "web"})
+			started <- response
+		}()
+		time.Sleep(100 * time.Millisecond)
+		go rt.StartProcesses()
+		<-cleaning
+		status := waitRPCState(t, dir, "STARTING")
+		if len(started) != 0 || status.Processes[0].Generation != 0 {
+			t.Errorf("a process was started before the cleanup finished: %+v", status.Processes)
+		}
+		close(finish)
+		if response := <-started; !response.OK {
+			t.Errorf("start = %+v", response)
+		}
+		if status := waitRPCState(t, dir, "RUNNING"); status.Processes[0].Generation != 1 {
+			t.Errorf("status = %+v", status.Processes)
+		}
+	})
+	t.Run("shutdown", func(t *testing.T) {
+		rt, dir, cleaning, finish := newRuntime(t)
+		go rt.StartProcesses()
+		<-cleaning
+		if response, err := callRPC(t, dir, localrpc.Request{Method: "shutdown"}); err != nil || !response.OK {
+			t.Fatalf("shutdown = %+v, %v", response, err)
+		}
+		close(finish)
+		<-rt.startDone
+		rt.DoShutdown()
+		if snapshot := rt.controller.Snapshots()[0]; snapshot.Generation != 0 {
+			t.Errorf("a process was started after the shutdown request: %+v", snapshot)
+		}
+	})
+	t.Run("never started", func(t *testing.T) {
+		rt, _, cleaning, _ := newRuntime(t)
+		done := make(chan struct{})
+		go func() { defer close(done); rt.DoShutdown() }()
+		select {
+		case <-done:
+		case <-cleaning:
+			t.Error("a controller that is shutting down must not start cleaning")
+		case <-time.After(20 * time.Second):
+			t.Fatal("shutdown is blocked")
+		}
+	})
 }
 
 func contextWithTimeout(timeout time.Duration) (context.Context, context.CancelFunc) {

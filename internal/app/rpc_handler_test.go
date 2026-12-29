@@ -10,7 +10,7 @@ import (
 	"procctl/process"
 )
 
-// 关闭开始后：拉起进程的请求一律拒绝，查询与停止仍可用。
+// 关闭开始后：拉起进程的请求一律拒绝，查询仍可用；停止由关闭流程接手，如实告知而不谎称已停止。
 func TestRPCDuringShutdown(t *testing.T) {
 	rt, _ := newRunningTestRuntime(t, "web")
 	ctx := context.Background()
@@ -20,12 +20,15 @@ func TestRPCDuringShutdown(t *testing.T) {
 			t.Fatalf("shutdown = %+v", response)
 		}
 	}
-	for _, method := range []string{"start", "restart", "reload"} {
+	for _, method := range []string{"start", "restart", "reload", "stop"} {
 		if response := rt.handleRPC(ctx, localrpc.Request{Method: method, Name: "web"}); response.OK || !strings.Contains(response.Error, "正在关闭") {
 			t.Errorf("%s = %+v", method, response)
 		}
 	}
-	for _, method := range []string{"ping", "status", "stop", "stop-all"} {
+	if response := rt.handleRPC(ctx, localrpc.Request{Method: "stop-all"}); response.OK || !strings.Contains(response.Results[0].Error, "由关闭流程继续停止") {
+		t.Errorf("stop-all = %+v", response)
+	}
+	for _, method := range []string{"ping", "status"} {
 		if response := rt.handleRPC(ctx, localrpc.Request{Method: method, Name: "web"}); !response.OK {
 			t.Errorf("%s = %+v", method, response)
 		}

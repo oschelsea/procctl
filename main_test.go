@@ -62,6 +62,18 @@ func TestParseArgsOperations(t *testing.T) {
 		{"stop", "--force", "--workdir=../b"},
 		{"--daemon", "--workdir", "../b"},
 		{"--workdir", "../b", "status"},
+		{"install", "--workdir", "../a", "--workdir=../b"},
+		// 不起作用的选项要指出来：uninstall 后面的目录若被忽略，卸载的就是当前目录的产品。
+		{"uninstall", "../b"},
+		{"uninstall", "--config=b.yml"},
+		{"status", "my.yml"},
+		{"start", "--force"},
+		{"reload", "--force"},
+		{"--force"},
+		{"start", "--daemon"},
+		{"--daemon", "status"},
+		{"--service", "--daemon"},
+		{"install", "--service"},
 	}
 	for _, args := range invalidCases {
 		if _, err := parseArgs(args); err == nil {
@@ -102,6 +114,13 @@ func TestParseArgsCtl(t *testing.T) {
 		{"ctl", "stop-all", "a"},
 		{"ctl", "stop", "a", "--force"},
 		{"start", "ctl", "status"},
+		// 写在 ctl 之前的选项同样要检查，不能因为后面的参数归 ctl 就放过。
+		{"--workdir", "../b", "ctl", "stop-all"},
+		{"my.yml", "ctl", "status"},
+		{"--config=my.yml", "ctl", "status"},
+		{"--force", "ctl", "stop", "a"},
+		{"--daemon", "ctl", "status"},
+		{"--service", "ctl", "status"},
 	}
 	for _, args := range invalidCases {
 		if _, err := parseArgs(args); err == nil {
@@ -109,8 +128,10 @@ func TestParseArgsCtl(t *testing.T) {
 		}
 	}
 
-	if opts, err := parseArgs([]string{"ctl", "--help"}); err != nil || !opts.help {
-		t.Fatalf("ctl --help should show usage, got %+v, %v", opts, err)
+	for _, args := range [][]string{{"ctl", "--help"}, {"--help", "ctl"}, {"--force", "status", "x.yml", "--help"}} {
+		if opts, err := parseArgs(args); err != nil || !opts.help {
+			t.Fatalf("parseArgs(%v) should show usage, got %+v, %v", args, opts, err)
+		}
 	}
 }
 

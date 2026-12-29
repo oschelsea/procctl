@@ -3,6 +3,8 @@ package process
 import (
 	"context"
 	"runtime"
+	"slices"
+	"sync"
 	"time"
 
 	gopsprocess "github.com/shirou/gopsutil/v4/process"
@@ -80,7 +82,7 @@ func treeWaitContext(ctx context.Context, handle *ProcessHandle, leftover time.D
 // 因此同时记录创建时间作为身份，等待与强制终止前都据此确认仍是同一个进程。
 type treeMember struct {
 	pid        int
-	createTime int64 // 毫秒时间戳；0 表示采集时无法读取，只能按 PID 判断
+	createTime int64 // 见 processCreateTime；0 表示采集时无法读取，只能按 PID 判断
 }
 
 func newTreeMember(pid int) treeMember {
@@ -89,16 +91,13 @@ func newTreeMember(pid int) treeMember {
 
 // alive 判断该成员是否仍是采集时的那个进程且尚未退出。
 func (m treeMember) alive() bool {
-	proc, err := gopsprocess.NewProcess(int32(m.pid))
-	if err != nil {
-		return false
-	}
 	if m.createTime == 0 {
-		return true
+		exists, err := gopsprocess.PidExists(int32(m.pid))
+		return err == nil && exists
 	}
-	createTime, err := proc.CreateTime()
-	// 采集时能读到创建时间而现在读不到，说明该 PID 已属于另一个进程。
-	return err == nil && sameCreateTime(m.createTime, createTime)
+	// 采集时能读到创建时间而现在读不到，说明该进程已经退出（或该 PID 已属于另一个进程）。
+	current := currentCreateTime(m.pid, m.createTime)
+	return current != 0 && sameCreateTime(m.createTime, current)
 }
 
 // leftoverTree 记录一个实例的主进程退出后，它的进程树中仍在运行的成员。
@@ -108,17 +107,23 @@ func (m treeMember) alive() bool {
 // 并在下一次启动该进程之前终止它们。主进程退出后不再启动的情况（正常退出且策略不重启）不做处理：
 // 用启动脚本拉起服务后脚本自身退出的用法依赖这一点。
 type leftoverTree struct {
-	leaderPID int
-	members   []treeMember
+	leaderPID        int
+	leaderCreateTime int64
+
+	mu      sync.Mutex
+	members []treeMember
 }
 
-// alivePids 返回仍然存活且身份未变的成员 PID。
+// alivePids 返回登记的成员中仍然存活且身份未变的 PID。
 func (t *leftoverTree) alivePids() []int {
 	if t == nil {
 		return nil
 	}
+	t.mu.Lock()
+	members := slices.Clone(t.members)
+	t.mu.Unlock()
 	var pids []int
-	for _, member := range t.members {
+	for _, member := range members {
 		if member.alive() {
 			pids = append(pids, member.pid)
 		}
@@ -126,17 +131,43 @@ func (t *leftoverTree) alivePids() []int {
 	return pids
 }
 
+// refresh 补上登记之后新出现的成员，返回仍然存活的 PID。
+// 登记的可能只是启动器：它随后拉起真正的服务再退出，只看登记过的成员会以为什么都没有留下。
+func (t *leftoverTree) refresh() []int {
+	if t == nil {
+		return nil
+	}
+	t.mu.Lock()
+	for _, found := range collectNewLeftovers(t.leaderPID, t.leaderCreateTime, t.members) {
+		if !slices.Contains(t.members, found) {
+			t.members = append(t.members, found)
+		}
+	}
+	t.mu.Unlock()
+	return t.alivePids()
+}
+
 // terminate 终止仍然存活的成员（及其子孙）：先请求优雅退出，grace 用尽或 ctx 取消后强制终止。
-func (t *leftoverTree) terminate(ctx context.Context, grace time.Duration) {
-	if len(t.alivePids()) == 0 {
-		return
+// 返回未能终止的 PID。
+func (t *leftoverTree) terminate(ctx context.Context, grace time.Duration) []int {
+	// 终止期间仍可能有新进程出现（启动器收到请求前刚拉起了服务），第二轮把它们也收拾掉。
+	remaining := t.refresh()
+	for round := 0; round < 2 && len(remaining) > 0; round++ {
+		if round > 0 {
+			grace = min(grace, leftoverTreeGrace)
+		}
+		t.mu.Lock()
+		members := slices.Clone(t.members)
+		t.mu.Unlock()
+		terminateLeftoverTree(ctx, t.leaderPID, members, grace)
+		// 强制终止是异步生效的，稍等片刻，使随后的确认反映结果。
+		deadline := time.Now().Add(2 * time.Second)
+		for len(t.alivePids()) > 0 && time.Now().Before(deadline) {
+			time.Sleep(20 * time.Millisecond)
+		}
+		remaining = t.refresh()
 	}
-	terminateLeftoverTree(ctx, t.leaderPID, t.members, grace)
-	// 强制终止是异步生效的，稍等片刻，使调用方随后的确认反映结果。
-	deadline := time.Now().Add(2 * time.Second)
-	for len(t.alivePids()) > 0 && time.Now().Before(deadline) {
-		time.Sleep(20 * time.Millisecond)
-	}
+	return remaining
 }
 
 // reap 用于停止流程中主进程已经退出之后：成员最多再保留 leftoverTreeGrace，之后强制终止。

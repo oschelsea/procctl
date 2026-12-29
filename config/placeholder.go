@@ -75,6 +75,13 @@ func (r *PlaceholderResolver) Resolve(text string) (string, error) {
 		// sub[1]=key, sub[2]=冒号后的默认值（可能为空字符串）
 		// 通过原始匹配中是否包含 ':' 来判断是否声明了默认值
 		hasDefault := strings.Contains(m[2:len(m)-1], ":")
+		if strings.Contains(sub[2], "${") {
+			// 默认值到第一个 } 为止，嵌套写法会悄悄得到残缺的结果（多出一个 }，或保留内层的原文）。
+			if firstErr == nil {
+				firstErr = fmt.Errorf("占位符 %s 的默认值中不能再使用占位符: %s", sub[1], text)
+			}
+			return m
+		}
 		val, err := r.resolveValue(sub[1], sub[2], hasDefault)
 		if err != nil {
 			if firstErr == nil {

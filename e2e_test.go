@@ -36,6 +36,9 @@ var (
 )
 
 func TestMain(m *testing.M) {
+	if os.Getenv("GO_SCRIPT_STUB") != "" {
+		runScriptStub()
+	}
 	code := m.Run()
 	if binary != "" {
 		_ = os.RemoveAll(filepath.Dir(binary))
@@ -177,7 +180,8 @@ func TestE2EExitCodes(t *testing.T) {
 	p.expect(1, []string{"reload"})
 	p.expect(1, []string{"start"}, "processes.yml", "无效")
 	p.expect(1, []string{"--daemon"}, "启动进程控制器失败")
-	p.expect(1, []string{"install"}, "")
+	p.expect(1, []string{"install"}, "processes.yml")
+	p.expect(2, []string{"uninstall", p.dir}, "--workdir")
 	// 登记其他目录的产品时，默认配置也在那个目录里找。
 	other := filepath.Join(p.dir, "other")
 	if err := os.Mkdir(other, 0o755); err != nil {

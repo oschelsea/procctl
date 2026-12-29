@@ -222,6 +222,11 @@ func (c *unknownFieldChecker) check(node *yaml.Node, typ reflect.Type) {
 		c.check(node.Alias, typ)
 	case node.Kind == yaml.SequenceNode && typ.Kind() == reflect.Slice:
 		for _, item := range node.Content {
+			// 解码器会丢弃字符串列表中的空值，使后面的参数整体前移。
+			if typ.Elem().Kind() == reflect.String && isNullNode(item) {
+				c.problems = append(c.problems, fmt.Sprintf("line %d: 列表中有一项没有值；需要空字符串时请写成 \"\"", item.Line))
+				continue
+			}
 			c.check(item, typ.Elem())
 		}
 	case node.Kind == yaml.MappingNode && typ.Kind() == reflect.Struct:
@@ -245,6 +250,13 @@ func (c *unknownFieldChecker) check(node *yaml.Node, typ reflect.Type) {
 			c.check(value, field)
 		}
 	}
+}
+
+func isNullNode(node *yaml.Node) bool {
+	if node.Kind == yaml.AliasNode {
+		node = node.Alias
+	}
+	return node.Kind == yaml.ScalarNode && node.ShortTag() == "!!null"
 }
 
 // checkMerge 检查合并键（<<: *anchor 或 <<: [*a, *b]）引入的字段。
@@ -295,6 +307,9 @@ func (l *ConfigLoader) decodeFile(root *yaml.Node, baseDir string) (*ControllerC
 	if err := validateSpecs(config.Specs); err != nil {
 		return nil, err
 	}
+	for _, warning := range outputWarnings(config.Specs) {
+		slog.Warn(warning)
+	}
 	slog.Debug(fmt.Sprintf("配置加载完成，进程数量: %d", len(config.Specs)))
 	return config, nil
 }
@@ -307,6 +322,8 @@ func (l *ConfigLoader) buildSpec(item processFile, baseDir string) (ProcessSpec,
 	} else if !filepath.IsAbs(workDir) {
 		workDir = filepath.Join(baseDir, workDir)
 	}
+	// 去掉结尾的分隔符，否则写成 app-${LATEST_SEMANTIC_VERSION}/ 时占位符不在路径的最后一段，无法解析。
+	workDir = filepath.Clean(workDir)
 	// 工作目录本身可能含占位符，以 baseDir 为基准解析最新版本号子目录，供后续版本号查找使用
 	workDir = l.resolveLatestDirIn(workDir, baseDir)
 	absWorkDir, err := filepath.Abs(workDir)

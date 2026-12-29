@@ -103,3 +103,21 @@ func TestProcessStatusEntryOmitsZeroTimes(t *testing.T) {
 		}
 	}
 }
+
+// 定时写入与状态变化同时发生时，先开始的写入不能用旧快照盖掉后来的状态：
+// 关闭期间状态文件若又变回 RUNNING，外部命令会把控制器当作失去响应。
+func TestConcurrentWritesPublishTheLatestState(t *testing.T) {
+	dir := t.TempDir()
+	sw := NewStatusWriter(newAppTestController(t, appTestSpec("demo", "")), filepath.Join(dir, StatusFileName), "")
+	sw.SetState("RUNNING")
+	sw.ioMu.Lock()
+	written := make(chan struct{})
+	go func() { defer close(written); sw.WriteNow() }()
+	time.Sleep(100 * time.Millisecond) // 让它排队等待写入
+	sw.SetState("STOPPING")
+	sw.ioMu.Unlock()
+	<-written
+	if st := ReadControllerStatus(dir); st == nil || st.State != "STOPPING" {
+		t.Errorf("status = %+v", st)
+	}
+}

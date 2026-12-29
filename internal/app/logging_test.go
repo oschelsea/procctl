@@ -8,6 +8,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/gofrs/flock"
 )
 
 func TestSizeRollingWriter(t *testing.T) {
@@ -142,25 +144,56 @@ func TestSharedLogWriterNeverRotatesAndFollowsRotation(t *testing.T) {
 	}
 }
 
-func TestSetupClientLoggingUsesSharedWriter(t *testing.T) {
+// 只有取得实例锁、确实成为控制器的进程才能滚动日志：同一目录下误启动的第二个控制器若先行滚动，
+// 正在运行的控制器就会继续写进已被改名的归档。
+func TestOnlyInstanceOwnerRotatesTheLog(t *testing.T) {
+	OwnLogFile() // 尚未配置日志输出时不起作用
 	t.Setenv("LOGGING_DIR", t.TempDir())
 	previous := slog.Default()
 	t.Cleanup(func() {
 		CloseLogWriter()
 		slog.SetDefault(previous)
 	})
-	SetupClientLogging()
-	logWriterMu.Lock()
-	shared := logWriter != nil && logWriter.shared
-	logWriterMu.Unlock()
-	if !shared {
-		t.Fatal("SetupClientLogging must not install a rotating writer")
+	shared := func() bool {
+		logWriterMu.Lock()
+		defer logWriterMu.Unlock()
+		return logWriter != nil && logWriter.shared
+	}
+	dir := t.TempDir()
+	lock := flock.New(filepath.Join(dir, LockFileName))
+	if locked, err := lock.TryLock(); err != nil || !locked {
+		t.Fatal(locked, err)
 	}
 	SetupLogging()
-	logWriterMu.Lock()
-	shared = logWriter != nil && logWriter.shared
-	logWriterMu.Unlock()
-	if shared {
-		t.Fatal("SetupLogging must install the rotating writer owned by the controller")
+	if code := RunController("missing.yml", true, dir); code != 1 || !shared() {
+		t.Errorf("without the instance lock: exit code %d, shared = %v", code, shared())
+	}
+	_ = lock.Unlock()
+	if code := RunController("missing.yml", true, dir); code != 1 || shared() {
+		t.Errorf("with the instance lock: exit code %d, shared = %v", code, shared())
+	}
+	SetupLogging()
+	if !shared() {
+		t.Error("SetupLogging must not claim the log file")
+	}
+}
+
+// 滚动时关闭旧文件可能报错（如磁盘写满时延迟写入失败）。句柄此时已经失效，必须重新打开，不能丢掉之后的全部日志。
+func TestLoggingContinuesAfterFailedClose(t *testing.T) {
+	dir := t.TempDir()
+	w := newSizeRollingWriter(dir, "app", 10, 2)
+	t.Cleanup(func() { _ = w.Close() })
+	if _, err := w.Write([]byte("123456789\n")); err != nil {
+		t.Fatal(err)
+	}
+	_ = w.file.Close() // 使滚动时的 Close 报错
+	for _, line := range []string{"second\n", "third\n"} {
+		if _, err := w.Write([]byte(line)); err != nil {
+			t.Errorf("write %q: %v", line, err)
+		}
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "app.log"))
+	if err != nil || !strings.Contains(string(data), "second\nthird\n") {
+		t.Errorf("app.log = %q, %v", data, err)
 	}
 }

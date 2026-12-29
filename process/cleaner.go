@@ -226,7 +226,7 @@ func (c *ProcessCleaner) confirmRegisteredProcess(rec PidRecord, spec *config.Pr
 		return false
 	}
 	if rec.CreateTime > 0 {
-		actual := processCreateTime(rec.Pid)
+		actual := currentCreateTime(rec.Pid, rec.CreateTime)
 		if actual == 0 {
 			slog.Warn("无法读取进程创建时间，不能确认 PID 注册记录的身份，为避免误杀未清理；若确为遗留进程请手动终止",
 				"name", rec.Name, "pid", rec.Pid)

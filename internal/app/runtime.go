@@ -57,6 +57,9 @@ func RunController(configFile string, daemonMode bool, dir string) int {
 	}
 	defer unlock()
 
+	// 从这里起才确定日志文件归本进程所有：没能取得实例锁的进程不能滚动正在运行的控制器的日志。
+	OwnLogFile()
+	ignoreBrokenPipe()
 	return start(configFile, daemonMode, dir, unlock)
 }
 
@@ -72,6 +75,11 @@ type ControllerRuntime struct {
 	rpcServer  *localrpc.Server
 	shutdownCh chan string
 
+	// cleanLeftovers 清理上次异常退出留下的受管进程，releaseOps 随后放行启停操作，见 prepare。
+	cleanLeftovers func()
+	releaseOps     func()
+	prepareOnce    sync.Once
+
 	startOnce    sync.Once
 	startBegan   chan struct{}
 	startDone    chan struct{}
@@ -84,6 +92,10 @@ type ControllerRuntime struct {
 }
 
 // NewControllerRuntime 加载配置并初始化 Controller、状态文件与遗留进程清理器。
+//
+// 遗留进程在 StartProcesses 中才清理：它们按各自的 shutdown.timeout 优雅停止，可能需要数分钟，
+// 期间本机 RPC 必须已经可用，外部命令才能看到控制器正在启动，也才能让它停下来。
+// 启停请求在清理结束之前排队等待。
 func NewControllerRuntime(configFile, dir string) (*ControllerRuntime, error) {
 	cfg, err := LoadConfig(configFile)
 	if err != nil {
@@ -91,8 +103,6 @@ func NewControllerRuntime(configFile, dir string) (*ControllerRuntime, error) {
 	}
 
 	registry := process.NewPidRegistry(filepath.Join(dir, PidRegistryFileName))
-	cleaner := process.NewProcessCleaner(registry)
-	cleaner.CleanupSpecs(cfg.Specs)
 	controller, err := process.NewController(cfg.Specs, registry)
 	if err != nil {
 		return nil, err
@@ -117,8 +127,24 @@ func NewControllerRuntime(configFile, dir string) (*ControllerRuntime, error) {
 		cancelStart:  cancelStart,
 		reportStopCh: make(chan struct{}),
 		shutdownCh:   make(chan string, 2),
+		releaseOps:   controller.Reserve(),
+		cleanLeftovers: func() {
+			process.NewProcessCleaner(registry).CleanupSpecs(cfg.Specs)
+		},
 	}
 	return rt, nil
+}
+
+// prepare 在启动任何进程之前清理遗留进程，然后放行启停操作。clean 为 false 时只放行（控制器还没启动过进程就要关闭）。
+func (rt *ControllerRuntime) prepare(clean bool) {
+	rt.prepareOnce.Do(func() {
+		if rt.releaseOps != nil {
+			defer rt.releaseOps()
+		}
+		if clean && rt.cleanLeftovers != nil && rt.startCtx.Err() == nil {
+			rt.cleanLeftovers()
+		}
+	})
 }
 
 // StartProcesses 启动全部受管进程并进入运行阶段（幂等）。
@@ -126,6 +152,7 @@ func (rt *ControllerRuntime) StartProcesses() {
 	rt.startOnce.Do(func() {
 		close(rt.startBegan)
 		defer close(rt.startDone)
+		rt.prepare(true)
 		snapshots := rt.controller.Snapshots()
 		enabled := 0
 		for _, snapshot := range snapshots {
@@ -191,6 +218,7 @@ func (rt *ControllerRuntime) DoShutdown() {
 				slog.Warn("启动编排取消响应超时，关闭流程将继续等待 Controller 串行化")
 			}
 		default:
+			rt.prepare(false)
 		}
 		close(rt.reportStopCh)
 		rt.sw.SetState("STOPPING")
@@ -281,6 +309,14 @@ func start(configFile string, daemonMode bool, dir string, unlock func()) (code 
 	return 0
 }
 
+// ignoreBrokenPipe 使控制器在标准输出或标准错误的读取端关闭后继续运行。
+//
+// 例如 procctl --daemon 2>&1 | tee log 中的 tee 先退出：Go 程序向已断开的标准输出、标准错误写入时默认被 SIGPIPE
+// 终止，受管进程就无人看管了。接收该信号后写入只会返回错误。不能用 signal.Ignore：忽略状态会被受管进程继承。
+func ignoreBrokenPipe() {
+	signal.Notify(make(chan os.Signal, 1), syscall.SIGPIPE)
+}
+
 // shutdownSignals 返回触发优雅关闭的信号。
 //
 // 包括 SIGHUP：前台运行时关闭终端或 SSH 断开会收到它，默认动作是立即终止控制器，
@@ -306,7 +342,17 @@ func waitForceSignal(signals <-chan os.Signal) os.Signal {
 
 // LoadConfig 加载控制器配置文件。
 func LoadConfig(configFile string) (*config.ControllerConfig, error) {
-	return config.NewConfigLoader().LoadFromFile(configFile)
+	cfg, err := config.NewConfigLoader().LoadFromFile(configFile)
+	if err != nil {
+		return nil, err
+	}
+	for _, spec := range cfg.Specs {
+		if spec.Enabled && spec.Shutdown.Timeout >= ShutdownBudget {
+			slog.Warn(fmt.Sprintf("进程 %s 的 shutdown.timeout 为 %s，关闭控制器时停止全部进程的总预算是 %s，届时它可能在超时之前就被强制终止",
+				spec.Name, spec.Shutdown.Timeout, ShutdownBudget))
+		}
+	}
+	return cfg, nil
 }
 
 // abortOnPanic 处理主流程中 recover 到的 panic：记录堆栈，尽力停止受管进程，返回非零退出码。

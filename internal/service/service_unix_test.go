@@ -27,3 +27,24 @@ func TestSystemdOwnerReadsUnit(t *testing.T) {
 		t.Errorf("missing unit: %v, %v", exists, err)
 	}
 }
+
+// 从未安装过的目录不能报告卸载成功；unit 文件已被删除、只剩启用链接时仍要能清理。
+func TestEnabledInSystemd(t *testing.T) {
+	units := t.TempDir()
+	if enabledInSystemd(units, "procctl-app") {
+		t.Error("nothing is enabled in an empty directory")
+	}
+	wants := filepath.Join(units, "multi-user.target.wants")
+	if err := os.Mkdir(wants, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(units, "procctl-app.service"), filepath.Join(wants, "procctl-app.service")); err != nil {
+		t.Fatal(err)
+	}
+	if !enabledInSystemd(units, "procctl-app") {
+		t.Error("a dangling link left by an interrupted uninstall was not found")
+	}
+	if enabledInSystemd(units, "procctl-other") {
+		t.Error("another product's link was taken for this one")
+	}
+}

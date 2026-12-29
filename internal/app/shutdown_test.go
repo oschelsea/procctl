@@ -1,10 +1,13 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -170,5 +173,24 @@ processes:
 	<-done
 	if status := ReadControllerStatus(dir); status == nil || status.State != "STOPPED" {
 		t.Errorf("final status = %+v", status)
+	}
+}
+
+// shutdown.timeout 达到关闭总预算时，该进程在关闭控制器时得不到配置的时长，加载时要指出来。
+func TestLoadConfigWarnsAboutShutdownBudget(t *testing.T) {
+	var logged bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logged, nil)))
+	defer slog.SetDefault(previous)
+	path := filepath.Join(t.TempDir(), "processes.yml")
+	for timeout, warned := range map[string]bool{"119s": false, "2m": true} {
+		logged.Reset()
+		writeFile(t, path, "version: 2\nprocesses:\n  - name: slow-db\n    exec: {command: server}\n    shutdown: {timeout: "+timeout+"}\n")
+		if _, err := LoadConfig(path); err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Contains(logged.String(), "slow-db"); got != warned {
+			t.Errorf("timeout %s: log = %q", timeout, logged.String())
+		}
 	}
 }

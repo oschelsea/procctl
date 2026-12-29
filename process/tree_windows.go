@@ -116,7 +116,7 @@ func taskkill(pids []int, flags ...string) *exec.Cmd {
 		args = append(args, "/PID", strconv.Itoa(pid))
 	}
 	c := exec.Command("taskkill", args...)
-	hideHelperWindow(c)
+	prepareHelperCommand(c)
 	return c
 }
 
@@ -212,6 +212,21 @@ func collectLeftoverMembers(leaderPID int, leaderCreateTime int64) []treeMember 
 	}
 	members, _ := collectDescendants(treeMember{pid: leaderPID, createTime: leaderCreateTime})
 	return members
+}
+
+// collectNewLeftovers 返回残留进程登记之后又拉起的进程：从全部登记成员（包括已经退出的）沿父 PID 查找。
+func collectNewLeftovers(_ int, _ int64, members []treeMember) []treeMember {
+	found, _ := collectDescendants(members...)
+	return found
+}
+
+// forceKillTree 立即强制终止以 pid 为根的进程树。先采集再终止：根退出后不影响按父 PID 查找，但查找需要它的创建时间。
+func forceKillTree(pid int) {
+	root := newTreeMember(pid)
+	descendants, _ := collectDescendants(root)
+	for _, member := range aliveMembers(append([]treeMember{root}, descendants...)) {
+		forceKillProcess(member.pid)
+	}
 }
 
 // terminateLeftoverTree 逐个终止仍存活的残留成员及其子孙。主进程已不存在，无法再按整棵树一次终止。

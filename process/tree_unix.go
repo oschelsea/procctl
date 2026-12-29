@@ -49,7 +49,7 @@ func signalTarget(root treeMember) int {
 	}
 	if root.createTime != 0 {
 		// 该 PID 已属于另一个进程：进程组非空期间其组 ID 不会被复用，说明原来的组已全部退出。
-		if current := processCreateTime(root.pid); current != 0 && !sameCreateTime(root.createTime, current) {
+		if current := currentCreateTime(root.pid, root.createTime); current != 0 && !sameCreateTime(root.createTime, current) {
 			return 0
 		}
 	}
@@ -90,6 +90,14 @@ func collectLeftoverMembers(leaderPID int, leaderCreateTime int64) []treeMember 
 	if leaderPID <= 0 || leaderCreateTime <= 0 || !isProcessGroupAlive(leaderPID) {
 		return nil
 	}
+	// 进程组非空期间其组 ID 不会被复用；该 PID 上已是另一个进程，说明原来的组早已全部退出。
+	if current := currentCreateTime(leaderPID, leaderCreateTime); current != 0 && !sameCreateTime(leaderCreateTime, current) {
+		return nil
+	}
+	slack := createTimeSlack()
+	if isBootIdentity(leaderCreateTime) {
+		slack = 0
+	}
 	pids, err := gopsprocess.Pids()
 	if err != nil {
 		return nil
@@ -105,7 +113,7 @@ func collectLeftoverMembers(leaderPID int, leaderCreateTime int64) []treeMember 
 			continue
 		}
 		member := newTreeMember(pid)
-		if member.createTime == 0 || member.createTime+createTimeSlack() < leaderCreateTime {
+		if member.createTime == 0 || member.createTime+slack < leaderCreateTime {
 			continue
 		}
 		members = append(members, member)
@@ -117,6 +125,18 @@ func collectLeftoverMembers(leaderPID int, leaderCreateTime int64) []treeMember 
 // 调用方已确认至少有一个采集时的成员仍然存活：进程组非空期间其组 ID 不会被系统复用，按组发信号是安全的。
 func terminateLeftoverTree(ctx context.Context, leaderPID int, _ []treeMember, grace time.Duration) {
 	terminateProcessTree(ctx, treeMember{pid: leaderPID}, grace)
+}
+
+// collectNewLeftovers 返回残留进程登记之后又拉起的进程：它们同样留在主进程的进程组里。
+func collectNewLeftovers(leaderPID int, leaderCreateTime int64, _ []treeMember) []treeMember {
+	return collectLeftoverMembers(leaderPID, leaderCreateTime)
+}
+
+// forceKillTree 立即强制终止以 pid 为组长的进程组。
+func forceKillTree(pid int) {
+	if pid > 0 {
+		_ = syscall.Kill(-pid, syscall.SIGKILL)
+	}
 }
 
 // killProcessGracefully 向进程发送 SIGTERM 信号。

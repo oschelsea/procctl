@@ -18,8 +18,9 @@ const serviceNamePrefix = "procctl-"
 type Registration struct {
 	// Name 服务名。
 	Name string
-	// StartHint、RestartHint 通过服务管理器启动、重启该服务的命令，用于提示用户。
+	// StartHint、StopHint、RestartHint 通过服务管理器启动、停止、重启该服务的命令，用于提示用户。
 	StartHint   string
+	StopHint    string
 	RestartHint string
 }
 

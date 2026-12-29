@@ -34,25 +34,31 @@ func (s *Shell) SetReloader(reload func(context.Context) ([]process.ReloadResult
 
 func (s *Shell) Run() {
 	slog.Info("进程控制器已启动，输入 'help' 查看可用命令")
-	scanner := bufio.NewScanner(os.Stdin)
+	// 不使用 bufio.Scanner：它遇到超过 64 KiB 的行就停止读取，误粘贴一段长文本会使控制器连同全部进程一起退出。
+	reader := bufio.NewReader(os.Stdin)
 	for {
 		fmt.Print("> ")
-		if !scanner.Scan() {
-			return
-		}
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
-			continue
-		}
+		text, err := reader.ReadString('\n')
+		line := strings.TrimSpace(text)
 		if strings.EqualFold(line, "exit") || strings.EqualFold(line, "quit") {
 			return
 		}
-		s.processCommand(line)
+		if line != "" {
+			s.processCommand(line)
+		}
+		if err != nil {
+			return
+		}
 	}
 }
 
 func (s *Shell) processCommand(line string) {
 	command, name := splitShellCommand(line)
+	if name != "" && (command == "stop-all" || command == "reload") {
+		// 多半是想操作某一个进程，不能照常作用于全部进程。
+		fmt.Printf("%s 不接受参数: %s\n", command, name)
+		return
+	}
 	timeout := processOpTimeout
 	if command == "stop-all" {
 		timeout = stopAllTimeout

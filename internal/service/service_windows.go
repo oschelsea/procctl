@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unsafe"
 
 	"github.com/gofrs/flock"
 
@@ -31,8 +32,7 @@ const exitInitFailed = 1
 type procctlServiceHandler struct {
 	// initialize 创建控制器运行期，失败时自行记录日志并释放资源。
 	//
-	// 必须在连接服务管理器之后执行：它要先清理上次异常退出留下的进程，可能等到它们的 shutdown.timeout 用尽，
-	// 而服务进程启动后 30 秒内没有连接服务管理器就会被判定为启动失败并终止。
+	// 必须在连接服务管理器之后执行：服务进程启动后 30 秒内没有连接服务管理器就会被判定为启动失败并终止。
 	initialize func() (*app.ControllerRuntime, error)
 
 	rt  *app.ControllerRuntime
@@ -40,7 +40,9 @@ type procctlServiceHandler struct {
 }
 
 func (h *procctlServiceHandler) Execute(args []string, r <-chan svc.ChangeRequest, statuses chan<- svc.Status) (bool, uint32) {
-	const cmdsAccepted = svc.AcceptStop | svc.AcceptShutdown
+	// 同时接受预关机通知：普通的关机通知只留给服务几秒（WaitToKillServiceTimeout），
+	// 上报进度也不能延长，受管进程来不及优雅停止；预关机阶段可以等到 preshutdownTimeout。
+	const cmdsAccepted = svc.AcceptStop | svc.AcceptShutdown | svc.AcceptPreShutdown
 
 	runWithHeartbeat(svc.StartPending, func() { h.rt, h.err = h.initialize() }, r, statuses)
 	if h.err != nil {
@@ -58,7 +60,7 @@ func (h *procctlServiceHandler) Execute(args []string, r <-chan svc.ChangeReques
 			switch c.Cmd {
 			case svc.Interrogate:
 				statuses <- c.CurrentStatus
-			case svc.Stop, svc.Shutdown:
+			case svc.Stop, svc.Shutdown, svc.PreShutdown:
 				runWithHeartbeat(svc.StopPending, h.rt.DoShutdown, r, statuses)
 				return false, 0
 			default:
@@ -126,6 +128,7 @@ func RunService(configFile, workdir string) int {
 		return 1
 	}
 	defer func() { _ = lock.Unlock() }()
+	app.OwnLogFile()
 
 	handler := &procctlServiceHandler{initialize: func() (*app.ControllerRuntime, error) {
 		return initializeServiceRuntime(configFile, dataDir)
@@ -143,7 +146,7 @@ func RunService(configFile, workdir string) int {
 	return 0
 }
 
-// initializeServiceRuntime 创建控制器运行期（含清理遗留进程）并启动本机 RPC。
+// initializeServiceRuntime 创建控制器运行期并启动本机 RPC。
 func initializeServiceRuntime(configFile, dataDir string) (*app.ControllerRuntime, error) {
 	rt, err := app.NewControllerRuntime(configFile, dataDir)
 	if err != nil {
@@ -179,6 +182,7 @@ func LookupRegistration(workdir string) (Registration, bool) {
 	return Registration{
 		Name:        serviceName,
 		StartHint:   "net start " + serviceName,
+		StopHint:    "net stop " + serviceName,
 		RestartHint: fmt.Sprintf("net stop %s，然后 net start %s（PowerShell 可用 Restart-Service %s）", serviceName, serviceName, serviceName),
 	}, true
 }
@@ -263,6 +267,17 @@ func serviceRecoveryActions() []mgr.RecoveryAction {
 	}
 }
 
+// preshutdownTimeout 系统关机时服务管理器最多等待服务停止多久。必须超过优雅关闭的总预算；
+// 不设置时系统默认只等 10 秒。
+const preshutdownTimeout = app.ShutdownBudget + 30*time.Second
+
+// setPreshutdownTimeout 登记 preshutdownTimeout。mgr 包没有封装这项配置。
+func setPreshutdownTimeout(handle windows.Handle) error {
+	// 对应 SERVICE_PRESHUTDOWN_INFO，单位毫秒。
+	info := struct{ timeout uint32 }{uint32(preshutdownTimeout / time.Millisecond)}
+	return windows.ChangeServiceConfig2(handle, windows.SERVICE_CONFIG_PRESHUTDOWN_INFO, (*byte)(unsafe.Pointer(&info)))
+}
+
 // RunInstallOperation 注册 Windows 开机自启服务。
 func RunInstallOperation(configFile, workdir string) int {
 	dir := workdir
@@ -344,6 +359,10 @@ func RunInstallOperation(configFile, workdir string) int {
 		fmt.Fprintln(os.Stderr, "警告：设置服务故障恢复策略失败，控制器异常退出后不会被自动重启:", err)
 	}
 
+	if err := setPreshutdownTimeout(s.Handle); err != nil {
+		fmt.Fprintln(os.Stderr, "警告：设置关机等待时间失败，系统关机时受管进程可能来不及优雅停止:", err)
+	}
+
 	fmt.Printf("已安装开机自启服务: %s\n", serviceName)
 	fmt.Printf("产品目录: %s\n", absDir)
 	fmt.Printf("配置文件: %s\n", absConfig)
@@ -355,6 +374,48 @@ func RunInstallOperation(configFile, workdir string) int {
 	fmt.Printf("  net stop %s\n", serviceName)
 	fmt.Printf("  sc query %s\n", serviceName)
 	return 0
+}
+
+// uninstallStopTimeout 卸载时等待服务停止的时长：服务停止期间要优雅关闭全部受管进程。
+const uninstallStopTimeout = app.ShutdownBudget + time.Minute
+
+// serviceStopPollInterval 等待服务停止时查询状态的间隔；测试中可缩短。
+var serviceStopPollInterval = 250 * time.Millisecond
+
+// controllableService 是停止服务所需的操作，由 *mgr.Service 实现。
+type controllableService interface {
+	Control(svc.Cmd) (svc.Status, error)
+	Query() (svc.Status, error)
+}
+
+// stopService 停止服务并等到它确实停止。返回 nil 表示服务没有在运行。
+func stopService(s controllableService, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	for requested := false; ; time.Sleep(serviceStopPollInterval) {
+		if !requested {
+			_, err := s.Control(svc.Stop)
+			switch {
+			case err == nil:
+				requested = true
+			case errors.Is(err, windows.ERROR_SERVICE_NOT_ACTIVE):
+				return nil
+			case errors.Is(err, windows.ERROR_SERVICE_CANNOT_ACCEPT_CTRL):
+				// 正在启动或已经在停止：继续等待，启动完成后再次请求停止。
+			default:
+				return err
+			}
+		}
+		status, err := s.Query()
+		if err != nil {
+			return fmt.Errorf("查询服务状态失败: %w", err)
+		}
+		if status.State == svc.Stopped {
+			return nil
+		}
+		if !time.Now().Before(deadline) {
+			return fmt.Errorf("服务在 %s 内没有停止", timeout)
+		}
+	}
 }
 
 // RunUninstallOperation 卸载 Windows 开机自启服务。
@@ -393,18 +454,11 @@ func RunUninstallOperation(workdir string) int {
 	}
 	defer s.Close()
 
-	if _, err := s.Control(svc.Stop); err != nil {
-		slog.Debug("服务可能未在运行，继续卸载", "err", err)
-	} else {
-		// 等待服务状态真正转为 Stopped 后再删除，避免残留 MARKED_FOR_DELETE 状态
-		deadline := time.Now().Add(30 * time.Second)
-		for time.Now().Before(deadline) {
-			st, queryErr := s.Query()
-			if queryErr != nil || st.State == svc.Stopped {
-				break
-			}
-			time.Sleep(250 * time.Millisecond)
-		}
+	// 服务停止之后才删除：删除运行中的服务只会留下“标记为删除”的登记，控制器与受管进程照常运行，
+	// 却会被报告为已卸载。
+	if err := stopService(s, uninstallStopTimeout); err != nil {
+		fmt.Fprintf(os.Stderr, "错误：停止服务 %s 失败，未卸载: %v\n", serviceName, err)
+		return 1
 	}
 	if err := s.Delete(); err != nil {
 		fmt.Fprintln(os.Stderr, "错误：删除 Windows 服务失败:", err)

@@ -114,6 +114,7 @@ func captureStderr(t *testing.T, fn func()) string {
 var testRegistration = service.Registration{
 	Name:        "procctl-demo",
 	StartHint:   "systemctl start procctl-demo",
+	StopHint:    "systemctl stop procctl-demo",
 	RestartHint: "systemctl restart procctl-demo",
 }
 

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/gofrs/flock"
+	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc"
 
 	"procctl/internal/app"
@@ -65,7 +66,10 @@ func TestServiceHandlerLifecycle(t *testing.T) {
 	for name, stop := range map[string]func(*app.ControllerRuntime, chan<- svc.ChangeRequest){
 		"scm stop":        func(_ *app.ControllerRuntime, r chan<- svc.ChangeRequest) { r <- svc.ChangeRequest{Cmd: svc.Stop} },
 		"system shutdown": func(_ *app.ControllerRuntime, r chan<- svc.ChangeRequest) { r <- svc.ChangeRequest{Cmd: svc.Shutdown} },
-		"procctl stop":    func(rt *app.ControllerRuntime, _ chan<- svc.ChangeRequest) { rt.RequestShutdown("RPC") },
+		"pre-shutdown": func(_ *app.ControllerRuntime, r chan<- svc.ChangeRequest) {
+			r <- svc.ChangeRequest{Cmd: svc.PreShutdown}
+		},
+		"procctl stop": func(rt *app.ControllerRuntime, _ chan<- svc.ChangeRequest) { rt.RequestShutdown("RPC") },
 	} {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -92,7 +96,7 @@ func TestServiceHandlerLifecycle(t *testing.T) {
 			if got := nextStatus(t, statuses); got.State != svc.StartPending {
 				t.Fatalf("first status = %+v", got)
 			}
-			if got := nextStatus(t, statuses); got.State != svc.Running || got.Accepts&svc.AcceptStop == 0 || got.Accepts&svc.AcceptShutdown == 0 {
+			if got := nextStatus(t, statuses); got.State != svc.Running || got.Accepts != svc.AcceptStop|svc.AcceptShutdown|svc.AcceptPreShutdown {
 				t.Fatalf("second status = %+v", got)
 			}
 			// 查询与未支持的控制码都要原样回报当前状态，不能影响运行。
@@ -293,6 +297,65 @@ func TestInstallRejectsInvalidPaths(t *testing.T) {
 		if code != 1 || !strings.Contains(stderr, tc.want) {
 			t.Errorf("%s: code %d, stderr %q", name, code, stderr)
 		}
+	}
+}
+
+// fakeService 按顺序返回预设的停止请求结果与状态，用完后重复最后一项。
+type fakeService struct {
+	controls []error
+	states   []svc.State
+	queryErr error
+	stops    int
+}
+
+func (s *fakeService) Control(cmd svc.Cmd) (svc.Status, error) {
+	if cmd != svc.Stop {
+		return svc.Status{}, fmt.Errorf("unexpected control %d", cmd)
+	}
+	err := s.controls[min(s.stops, len(s.controls)-1)]
+	s.stops++
+	return svc.Status{}, err
+}
+
+func (s *fakeService) Query() (svc.Status, error) {
+	state := s.states[0]
+	if len(s.states) > 1 {
+		s.states = s.states[1:]
+	}
+	return svc.Status{State: state}, s.queryErr
+}
+
+// 卸载只能在服务确实停止之后删除登记：否则控制器与受管进程仍在运行，却报告为已卸载。
+func TestStopServiceBeforeUninstall(t *testing.T) {
+	previous := serviceStopPollInterval
+	serviceStopPollInterval = time.Millisecond
+	t.Cleanup(func() { serviceStopPollInterval = previous })
+	busy := windows.ERROR_SERVICE_CANNOT_ACCEPT_CTRL
+	for name, tc := range map[string]struct {
+		service fakeService
+		stops   int
+		want    string // 为空表示成功
+	}{
+		"not running":        {fakeService{controls: []error{windows.ERROR_SERVICE_NOT_ACTIVE}, states: []svc.State{svc.Stopped}}, 1, ""},
+		"stops gradually":    {fakeService{controls: []error{nil}, states: []svc.State{svc.StopPending, svc.StopPending, svc.Stopped}}, 1, ""},
+		"still starting":     {fakeService{controls: []error{busy, busy, nil}, states: []svc.State{svc.StartPending, svc.Running, svc.StopPending, svc.Stopped}}, 3, ""},
+		"already stopping":   {fakeService{controls: []error{busy}, states: []svc.State{svc.StopPending, svc.Stopped}}, 2, ""},
+		"access denied":      {fakeService{controls: []error{windows.ERROR_ACCESS_DENIED}, states: []svc.State{svc.Running}}, 1, windows.ERROR_ACCESS_DENIED.Error()},
+		"state is unknown":   {fakeService{controls: []error{nil}, states: []svc.State{0}, queryErr: windows.ERROR_ACCESS_DENIED}, 1, "查询服务状态失败"},
+		"never stops":        {fakeService{controls: []error{nil}, states: []svc.State{svc.StopPending}}, 1, "没有停止"},
+		"never accepts stop": {fakeService{controls: []error{busy}, states: []svc.State{svc.StartPending}}, 0, "没有停止"},
+	} {
+		err := stopService(&tc.service, 50*time.Millisecond)
+		if (err == nil) != (tc.want == "") || (err != nil && !strings.Contains(err.Error(), tc.want)) {
+			t.Errorf("%s: err = %v, want %q", name, err, tc.want)
+		}
+		if tc.stops > 0 && tc.service.stops != tc.stops {
+			t.Errorf("%s: stop requested %d times, want %d", name, tc.service.stops, tc.stops)
+		}
+	}
+	// 等待时长与关机等待时间都要覆盖优雅关闭的总预算。
+	if uninstallStopTimeout <= app.ShutdownBudget || preshutdownTimeout <= app.ShutdownBudget {
+		t.Errorf("uninstall waits %s and pre-shutdown %s, both must exceed %s", uninstallStopTimeout, preshutdownTimeout, app.ShutdownBudget)
 	}
 }
 

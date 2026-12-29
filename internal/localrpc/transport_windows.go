@@ -29,8 +29,42 @@ func pipePath(dataDir string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("解析 RPC 数据目录路径失败: %w", err)
 	}
+	// 同一个目录可能经由目录联接、符号链接或 8.3 短名称访问，它们必须得到同一个管道名：
+	// 实例锁认的是文件本身，名称不同时会看到“控制器在运行却没有响应”。目录还不存在时不会有控制器在运行。
+	if resolved, err := finalPath(abs); err == nil {
+		abs = resolved
+	}
 	sum := sha256.Sum256([]byte(strings.ToLower(filepath.Clean(abs))))
 	return fmt.Sprintf(`\\.\pipe\procctl-%x`, sum[:8]), nil
+}
+
+// finalPath 返回 path 实际指向的目录的长路径。不使用 filepath.EvalSymlinks：它不解析目录联接。
+func finalPath(path string) (string, error) {
+	pathPtr, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return "", err
+	}
+	handle, err := windows.CreateFile(pathPtr, 0,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		nil, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
+	if err != nil {
+		return "", err
+	}
+	defer windows.CloseHandle(handle)
+	buffer := make([]uint16, windows.MAX_LONG_PATH)
+	n, err := windows.GetFinalPathNameByHandle(handle, &buffer[0], uint32(len(buffer)), 0)
+	if err != nil {
+		return "", err
+	}
+	if n >= uint32(len(buffer)) {
+		return "", windows.ERROR_INSUFFICIENT_BUFFER
+	}
+	// 结果总是带 \\?\ 前缀；去掉它，普通目录得到的名称与直接用绝对路径计算时相同。
+	resolved := windows.UTF16ToString(buffer[:n])
+	if share, ok := strings.CutPrefix(resolved, `\\?\UNC\`); ok {
+		return `\\` + share, nil
+	}
+	return strings.TrimPrefix(resolved, `\\?\`), nil
 }
 
 // overlappedOp 是一次重叠 I/O 交给内核的状态。
@@ -261,6 +295,10 @@ func dial(ctx context.Context, dataDir string) (net.Conn, error) {
 			0,
 		)
 		if err == nil {
+			if err := verifyPipeServer(handle, dataDir); err != nil {
+				_ = windows.CloseHandle(handle)
+				return nil, err
+			}
 			return newPipeConn(handle, name)
 		}
 		switch err {
@@ -284,6 +322,67 @@ func dial(ctx context.Context, dataDir string) (net.Conn, error) {
 		case <-timer.C:
 		}
 	}
+}
+
+// pipeOwner 返回管道的所有者，即创建它的用户（以管理员身份运行时通常是 Administrators 组）；测试中可替换。
+var pipeOwner = func(handle windows.Handle) (*windows.SID, error) {
+	descriptor, err := windows.GetSecurityInfo(handle, windows.SE_KERNEL_OBJECT, windows.OWNER_SECURITY_INFORMATION)
+	if err != nil {
+		return nil, err
+	}
+	owner, _, err := descriptor.Owner()
+	return owner, err
+}
+
+// verifyPipeServer 确认管道确实可能是本产品的控制器创建的。
+//
+// 管道名可由数据目录推算，且不像文件那样受目录权限保护：控制器未运行时，本机任何用户都能抢先创建它并冒充控制器。
+// 应答中的配置文件路径会被 restart 用来启动进程，若不核实，就等于让对方以当前用户（往往是管理员）的身份执行命令。
+func verifyPipeServer(handle windows.Handle, dataDir string) error {
+	owner, err := pipeOwner(handle)
+	if err != nil {
+		return fmt.Errorf("无法确认本机 RPC 管道的创建者，拒绝连接: %w", err)
+	}
+	if owner == nil || !trustedPipeOwner(owner, dataDir) {
+		return fmt.Errorf("本机 RPC 管道由其他用户创建（%s），不是本产品的控制器，拒绝连接", accountName(owner))
+	}
+	return nil
+}
+
+// trustedPipeOwner 判断 owner 能否是控制器的运行身份：系统、管理员、当前用户，或在数据目录中拥有文件的用户。
+// 最后一类对应以专用账户运行的控制器；能写入数据目录的用户本来就能左右这个产品，信任它不会扩大权限。
+func trustedPipeOwner(owner *windows.SID, dataDir string) bool {
+	if owner.IsWellKnown(windows.WinLocalSystemSid) || owner.IsWellKnown(windows.WinBuiltinAdministratorsSid) {
+		return true
+	}
+	if user, err := windows.GetCurrentProcessToken().GetTokenUser(); err == nil && owner.Equals(user.User.Sid) {
+		return true
+	}
+	paths := []string{dataDir}
+	entries, _ := os.ReadDir(dataDir)
+	for _, entry := range entries {
+		paths = append(paths, filepath.Join(dataDir, entry.Name()))
+	}
+	for _, path := range paths {
+		descriptor, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION)
+		if err != nil {
+			continue
+		}
+		if fileOwner, _, err := descriptor.Owner(); err == nil && fileOwner != nil && owner.Equals(fileOwner) {
+			return true
+		}
+	}
+	return false
+}
+
+func accountName(sid *windows.SID) string {
+	if sid == nil {
+		return "未知"
+	}
+	if account, domain, _, err := sid.LookupAccount(""); err == nil {
+		return domain + `\` + account
+	}
+	return sid.String()
 }
 
 type pipeConn struct {

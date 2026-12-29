@@ -189,7 +189,7 @@ func TestRestartProcessScope(t *testing.T) {
 	}
 }
 
-// 关闭开始后拒绝一切会拉起进程的操作，但仍允许停止。
+// 关闭开始后拒绝一切会拉起进程的操作；停止也交给关闭流程按依赖顺序进行，不再占用操作门。
 func TestShutdownGate(t *testing.T) {
 	runner := newFakeRunner()
 	c := fakeController(t, runner, nil, fakeSpec("api"), fakeSpec("worker"))
@@ -208,8 +208,11 @@ func TestShutdownGate(t *testing.T) {
 			t.Errorf("%s during shutdown = %v", operation, err)
 		}
 	}
-	if err := c.StopProcess(ctx, "api"); err != nil {
+	if err := c.StopProcess(ctx, "api"); !errors.Is(err, errStopHandedOver) {
 		t.Errorf("stop during shutdown = %v", err)
+	}
+	if log := runner.log(); strings.Contains(log, "stop") {
+		t.Errorf("events = %q", log)
 	}
 	if !c.IsShuttingDown() {
 		t.Error("shutdown gate was reopened")

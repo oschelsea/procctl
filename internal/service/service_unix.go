@@ -38,6 +38,7 @@ func LookupRegistration(workdir string) (Registration, bool) {
 	return Registration{
 		Name:        serviceName,
 		StartHint:   "systemctl start " + serviceName,
+		StopHint:    "systemctl stop " + serviceName,
 		RestartHint: "systemctl restart " + serviceName,
 	}, true
 }
@@ -145,6 +146,12 @@ func RunInstallOperation(configFile, workdir string) int {
 	return 0
 }
 
+// enabledInSystemd 报告 unitDir 中是否留有启用 serviceName 的链接，不论它指向的 unit 文件是否还在。
+func enabledInSystemd(unitDir, serviceName string) bool {
+	links, _ := filepath.Glob(filepath.Join(unitDir, "*.wants", serviceName+".service"))
+	return len(links) > 0
+}
+
 // RunUninstallOperation 卸载 Linux systemd 开机自启服务（需要 root 权限）。
 func RunUninstallOperation(workdir string) int {
 	if runtime.GOOS != "linux" {
@@ -166,9 +173,9 @@ func RunUninstallOperation(workdir string) int {
 
 	// 只卸载登记给本目录的服务：另一个同名目录的产品会使用同一个服务名。
 	serviceName, err := findOwnService(absDir, systemdOwner(systemdUnitDir))
-	if errors.Is(err, errServiceNotFound) {
-		// unit 文件已不在：仍执行一遍，清理上次卸载中断留下的启用状态。
-		serviceName = productServiceName(absDir)
+	if name := productServiceName(absDir); errors.Is(err, errServiceNotFound) && enabledInSystemd(systemdUnitDir, name) {
+		// unit 文件已不在，但上次卸载中断留下了启用状态：仍执行一遍清理它。
+		serviceName = name
 	} else if err != nil {
 		fmt.Fprintln(os.Stderr, "错误：未卸载任何服务:", err)
 		return 1

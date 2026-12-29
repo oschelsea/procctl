@@ -36,6 +36,17 @@ type options struct {
 // 另有 procctl ctl <子命令> [进程名]：其后的参数全部属于 ctl，进程名可以与上述操作同名。
 func parseArgs(args []string) (*options, error) {
 	opts := &options{configFile: "processes.yml"}
+	setWorkdir := func(dir string) error {
+		if dir == "" {
+			return fmt.Errorf("--workdir 需要一个路径参数")
+		}
+		if opts.workdir != "" {
+			return fmt.Errorf("重复指定 --workdir: %s", dir)
+		}
+		opts.workdir = dir
+		return nil
+	}
+parsing:
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		switch arg {
@@ -51,10 +62,12 @@ func parseArgs(args []string) (*options, error) {
 			opts.version = true
 		case "--workdir":
 			i++
-			if i >= len(args) || args[i] == "" {
+			if i >= len(args) {
 				return nil, fmt.Errorf("--workdir 需要一个路径参数")
 			}
-			opts.workdir = args[i]
+			if err := setWorkdir(args[i]); err != nil {
+				return nil, err
+			}
 		case "--config":
 			i++
 			if i >= len(args) || args[i] == "" {
@@ -73,7 +86,7 @@ func parseArgs(args []string) (*options, error) {
 			if err := parseCtlArgs(opts, args[i+1:]); err != nil {
 				return nil, err
 			}
-			return opts, nil
+			break parsing
 		case "start", "stop", "status", "restart", "reload", "install", "uninstall":
 			if opts.operation != "" {
 				return nil, fmt.Errorf("不能同时指定多个操作: %s 与 %s", opts.operation, arg)
@@ -81,9 +94,8 @@ func parseArgs(args []string) (*options, error) {
 			opts.operation = arg
 		default:
 			if strings.HasPrefix(arg, "--workdir=") {
-				opts.workdir = strings.TrimPrefix(arg, "--workdir=")
-				if opts.workdir == "" {
-					return nil, fmt.Errorf("--workdir 需要一个路径参数")
+				if err := setWorkdir(strings.TrimPrefix(arg, "--workdir=")); err != nil {
+					return nil, err
 				}
 				continue
 			}
@@ -112,11 +124,39 @@ func parseArgs(args []string) (*options, error) {
 			opts.configExplicit = true
 		}
 	}
-	// 其他操作只认当前目录。若忽略 --workdir 照常执行，stop 之类的操作会落到另一个产品上。
-	if opts.workdir != "" && !opts.serviceMode && opts.operation != "install" && opts.operation != "uninstall" {
-		return nil, fmt.Errorf("--workdir 只能与 install、uninstall 一起使用；其他操作请先切换到产品目录")
+	if err := opts.validate(); err != nil {
+		return nil, err
 	}
 	return opts, nil
+}
+
+// validate 检查各选项能否一起使用。不起作用的选项一律报错而不是忽略：
+// 用户以为它生效了，操作却落到了别的产品上，或以别的方式执行。
+func (o *options) validate() error {
+	if o.help || o.version {
+		return nil
+	}
+	if o.serviceMode && (o.operation != "" || o.daemonMode) {
+		return fmt.Errorf("--service 由服务管理器使用，不能与其他操作或 --daemon 一起指定")
+	}
+	if o.daemonMode && o.operation != "" {
+		return fmt.Errorf("--daemon 以前台守护模式运行控制器，不能与 %s 一起使用", o.operation)
+	}
+	if o.force && o.operation != "stop" && o.operation != "restart" {
+		return fmt.Errorf("--force 只能与 stop、restart 一起使用")
+	}
+	if o.workdir != "" && !o.serviceMode && o.operation != "install" && o.operation != "uninstall" {
+		return fmt.Errorf("--workdir 只能与 install、uninstall 一起使用；其他操作请先切换到产品目录")
+	}
+	if o.configExplicit {
+		switch o.operation {
+		case "status", "ctl":
+			return fmt.Errorf("%s 作用于当前目录中运行的控制器，不接受配置文件: %s", o.operation, o.configFile)
+		case "uninstall":
+			return fmt.Errorf("uninstall 不接受参数 %s；要卸载其他目录的产品请使用 --workdir <目录>", o.configFile)
+		}
+	}
+	return nil
 }
 
 // parseCtlArgs 解析 procctl ctl 之后的参数：<子命令> [进程名]。
@@ -205,12 +245,7 @@ func main() {
 		opts.configFile = defaultConfigFileIn(opts.workdir)
 	}
 
-	// 运维操作与后台控制器写同一个日志文件，滚动只由控制器负责。
-	if opts.operation != "" {
-		app.SetupClientLogging()
-	} else {
-		app.SetupLogging()
-	}
+	app.SetupLogging()
 
 	dir := app.DataDir()
 	if err := os.MkdirAll(dir, 0755); err != nil {
