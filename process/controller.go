@@ -17,8 +17,10 @@ const waitReadyBackoffGrace = 3 * time.Minute
 
 // Controller 负责编排依赖关系和全局生命周期；单进程状态由 ProcessSupervisor 独占。
 type Controller struct {
-	opMu sync.Mutex
-	mu   sync.RWMutex
+	// opGate 是容量为 1 的操作门：启停、重载等操作逐个执行，写入即占用，读出即释放。
+	// 不用互斥锁，是因为排队等待必须能随调用方的 ctx 结束（见 acquireOp）。
+	opGate chan struct{}
+	mu     sync.RWMutex
 
 	specs        map[string]config.ProcessSpec
 	supervisors  map[string]*ProcessSupervisor
@@ -49,6 +51,7 @@ func NewController(specs []config.ProcessSpec, registry *PidRegistry) (*Controll
 		return nil, err
 	}
 	c := &Controller{
+		opGate:           make(chan struct{}, 1),
 		specs:            make(map[string]config.ProcessSpec, len(specs)),
 		supervisors:      make(map[string]*ProcessSupervisor, len(specs)),
 		topo:             topo,
@@ -65,9 +68,29 @@ func NewController(specs []config.ProcessSpec, registry *PidRegistry) (*Controll
 	return c, nil
 }
 
+// acquireOp 占用操作门。门被其他操作占用时最多等到 ctx 结束，此时返回错误且没有占用；
+// 门空闲时即使 ctx 已结束也会占用成功，由调用方按各自的方式处理过期的预算。
+func (c *Controller) acquireOp(ctx context.Context) error {
+	select {
+	case c.opGate <- struct{}{}:
+		return nil
+	default:
+	}
+	select {
+	case c.opGate <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("等待其他操作完成时已超时: %w", ctx.Err())
+	}
+}
+
+func (c *Controller) releaseOp() { <-c.opGate }
+
 func (c *Controller) StartProcess(ctx context.Context, name string) error {
-	c.opMu.Lock()
-	defer c.opMu.Unlock()
+	if err := c.acquireOp(ctx); err != nil {
+		return err
+	}
+	defer c.releaseOp()
 	if err := c.ensureAcceptingStarts(); err != nil {
 		return err
 	}
@@ -109,8 +132,10 @@ func (c *Controller) StartProcess(ctx context.Context, name string) error {
 }
 
 func (c *Controller) StopProcess(ctx context.Context, name string) error {
-	c.opMu.Lock()
-	defer c.opMu.Unlock()
+	if err := c.acquireOp(ctx); err != nil {
+		return err
+	}
+	defer c.releaseOp()
 	supervisor, ok := c.supervisors[name]
 	if !ok {
 		return fmt.Errorf("进程不存在: %s", name)
@@ -119,8 +144,10 @@ func (c *Controller) StopProcess(ctx context.Context, name string) error {
 }
 
 func (c *Controller) RestartProcess(ctx context.Context, name string) error {
-	c.opMu.Lock()
-	defer c.opMu.Unlock()
+	if err := c.acquireOp(ctx); err != nil {
+		return err
+	}
+	defer c.releaseOp()
 	if err := c.ensureAcceptingStarts(); err != nil {
 		return err
 	}
@@ -138,16 +165,23 @@ func (c *Controller) RestartProcess(ctx context.Context, name string) error {
 			return err
 		}
 	}
-	err := c.supervisors[name].Restart(ctx)
+	return c.describeStartFailure(ctx, name, c.supervisors[name].Restart(ctx))
+}
+
+// describeStartFailure 为启动目标进程的错误补充说明：命令没能启动、但已按重启策略安排重试时，
+// 操作仍按失败返回（进程并没有起来），同时让调用方知道稍后会自动重试。
+func (c *Controller) describeStartFailure(ctx context.Context, name string, err error) error {
 	if err != nil && ctx.Err() == nil && c.supervisors[name].Snapshot().Phase == PhaseBackoff {
-		return nil
+		return fmt.Errorf("启动失败，已按重启策略安排自动重试: %w", err)
 	}
 	return err
 }
 
 func (c *Controller) StartAll(ctx context.Context) []ProcessOperationResult {
-	c.opMu.Lock()
-	defer c.opMu.Unlock()
+	if err := c.acquireOp(ctx); err != nil {
+		return []ProcessOperationResult{{Name: "*", Err: err}}
+	}
+	defer c.releaseOp()
 	if err := c.ensureAcceptingStarts(); err != nil {
 		return []ProcessOperationResult{{Name: "*", Err: err}}
 	}
@@ -160,7 +194,7 @@ func (c *Controller) StartAll(ctx context.Context) []ProcessOperationResult {
 	return c.startSelectedLocked(ctx, selected, nil)
 }
 
-// startSelectedLocked 按依赖层启动 selected 中的进程并等待就绪，同层并行；调用方须持有 opMu。
+// startSelectedLocked 按依赖层启动 selected 中的进程并等待就绪，同层并行；调用方须占用操作门。
 // selected 必须对依赖封闭。blocked 中的进程不会被启动，直接以对应错误作为结果，依赖它们的进程随之失败。
 func (c *Controller) startSelectedLocked(ctx context.Context, selected map[string]bool, blocked map[string]error) []ProcessOperationResult {
 	for name := range selected {
@@ -192,21 +226,13 @@ func (c *Controller) startSelectedLocked(ctx context.Context, selected map[strin
 			wg.Add(1)
 			go func(index int, processName string) {
 				defer wg.Done()
-				// 关闭流程开始后拒绝继续拉起进程
-				if err := c.ensureAcceptingStarts(); err != nil {
-					levelResults[index] = ProcessOperationResult{Name: processName, Err: err}
-					return
-				}
-				spec := c.specs[processName]
-				if !spec.Enabled {
-					levelResults[index] = ProcessOperationResult{Name: processName, Err: fmt.Errorf("进程已禁用")}
-					return
-				}
-				err := c.startSupervisor(ctx, processName, true)
-				if err != nil {
-					err = fmt.Errorf("等待就绪: %w", err)
-				}
+				err := c.startSelected(ctx, processName)
 				levelResults[index] = ProcessOperationResult{Name: processName, Err: err}
+				if err != nil {
+					// 启动请求可能没有送达（预算已用完、关闭流程开始）。此后编排不会再处理该进程，
+					// 必须让它离开 WAITING_DEPENDENCY；已经开始启动的进程不受这个通知影响。
+					c.notifyDependencyFailed(processName, err)
+				}
 			}(i, name)
 		}
 		wg.Wait()
@@ -220,6 +246,25 @@ func (c *Controller) startSelectedLocked(ctx context.Context, selected map[strin
 	return results
 }
 
+// startSelected 启动编排中的一个进程并等待就绪，其依赖均已就绪。
+func (c *Controller) startSelected(ctx context.Context, name string) error {
+	// 关闭流程开始后拒绝继续拉起进程
+	if err := c.ensureAcceptingStarts(); err != nil {
+		return err
+	}
+	if !c.specs[name].Enabled {
+		return fmt.Errorf("进程已禁用")
+	}
+	// 预算可能已被前面的层用完，或编排已被取消：不再拉起一个无法等到它就绪的进程。
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("启动编排已中止，进程未启动: %w", err)
+	}
+	if err := c.startSupervisor(ctx, name, true); err != nil {
+		return fmt.Errorf("等待就绪: %w", err)
+	}
+	return nil
+}
+
 func (c *Controller) dependencyFailure(name string, failed map[string]error) error {
 	for _, dependency := range c.specs[name].Dependencies {
 		if err, ok := failed[dependency]; ok {
@@ -230,14 +275,18 @@ func (c *Controller) dependencyFailure(name string, failed map[string]error) err
 }
 
 func (c *Controller) StopAll(ctx context.Context) []ProcessOperationResult {
-	c.opMu.Lock()
-	defer c.opMu.Unlock()
+	if err := c.acquireOp(ctx); err != nil {
+		return []ProcessOperationResult{{Name: "*", Err: err}}
+	}
+	defer c.releaseOp()
 	return c.stopAllLocked(ctx)
 }
 
+// Shutdown 停止全部进程并关闭各 supervisor。ctx 限定的是停止流程的预算：
+// 等待进行中的操作结束不受它限制，否则会带着仍在运行的受管进程直接退出。
 func (c *Controller) Shutdown(ctx context.Context) []ProcessOperationResult {
-	c.opMu.Lock()
-	defer c.opMu.Unlock()
+	c.opGate <- struct{}{}
+	defer c.releaseOp()
 	c.BeginShutdown()
 	results := c.stopAllLocked(ctx)
 	// Close 阶段同样按依赖层并行，避免多进程串行关闭（每进程最多约 40s）耗尽总预算
@@ -360,20 +409,19 @@ func (c *Controller) startDependencyTree(ctx context.Context, name string, visit
 	return nil
 }
 
-// startSupervisor 启动进程；初次启动失败但已进入 BACKOFF 时，继续等待重试结果，
-// 避免 Controller 将可自动恢复的启动错误误判为最终失败。
+// startSupervisor 启动进程。waitReady 为 true 时等待它就绪：初次启动失败但已进入 BACKOFF 的，
+// 继续等待重试结果，避免将可自动恢复的启动错误误判为最终失败。
+// waitReady 为 false 时不等待重试，命令没能启动就返回错误。
 func (c *Controller) startSupervisor(ctx context.Context, name string, waitReady bool) error {
 	supervisor := c.supervisors[name]
 	err := supervisor.Start(ctx)
-	if err != nil {
-		if ctx.Err() != nil || supervisor.Snapshot().Phase != PhaseBackoff {
-			return err
-		}
+	if !waitReady {
+		return c.describeStartFailure(ctx, name, err)
 	}
-	if waitReady {
-		return c.waitReady(ctx, name)
+	if err != nil && (ctx.Err() != nil || supervisor.Snapshot().Phase != PhaseBackoff) {
+		return err
 	}
-	return nil
+	return c.waitReady(ctx, name)
 }
 
 func (c *Controller) waitReady(ctx context.Context, name string) error {

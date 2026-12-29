@@ -122,7 +122,9 @@ processes:
 
 字符串支持 `${key}` 和 `${key:default}`，解析顺序为环境变量、内置变量、默认值。内置变量包括 `user.dir`、`user.home`、`file.separator`、`path.separator`。
 
-`${LATEST_SEMANTIC_VERSION}` 会在进程工作目录中选择最大语义版本文件，可用于命令、参数、工作目录、环境变量、关闭命令及输出路径。注释中的占位符不会被解析。
+`${LATEST_SEMANTIC_VERSION}` 会在进程工作目录中选择最大语义版本文件，可用于命令、参数、工作目录、环境变量、关闭命令及输出路径。版本号按数值比较，替换时使用文件名中的原文（`app-2024.01.15.jar` 的前导零会保留）。注释中的占位符不会被解析。
+
+列表（如 `args`）中的占位符解析为空时仍保留为一个空字符串元素；其他字段解析为空等同于未配置，取默认值。
 
 占位符在加载配置时解析：控制器启动时一次，之后每次 `procctl reload` 重新解析一次。放入新版本文件后执行 `reload`，引用 `${LATEST_SEMANTIC_VERSION}` 的进程会被识别为配置有变化并按新版本重启。
 
@@ -322,7 +324,7 @@ procctl install | uninstall
 
 交互模式在 Shell 内支持 `status [name]`、`list`、`start <name>`、`stop <name>`、`restart <name>`、`stop-all`、`reload`、`exit`/`quit`。
 
-后台运行（`procctl start`、`--daemon`、系统服务）时没有交互 Shell，用 `procctl ctl` 对单个受管进程执行同样的操作，控制器本身保持运行：`ctl start|stop|restart <name>`、`ctl stop-all`、`ctl status [name]`。命令会等待操作完成（单个进程最长约 2 分钟，`stop-all` 最长约 5 分钟），成功返回 `0`，失败返回 `1` 并输出原因，用法错误返回 `2`。`ctl stop` 停止的进程期望状态变为 `DOWN`，不会被自动重启，直到再次 `ctl start`。注意 `procctl stop` 与 `procctl ctl stop <name>` 的区别：前者停止控制器和全部受管进程，后者只停止一个进程。
+后台运行（`procctl start`、`--daemon`、系统服务）时没有交互 Shell，用 `procctl ctl` 对单个受管进程执行同样的操作，控制器本身保持运行：`ctl start|stop|restart <name>`、`ctl stop-all`、`ctl status [name]`。命令会等待操作完成（单个进程最长约 2 分钟，`stop-all` 最长约 5 分钟），成功返回 `0`，失败返回 `1` 并输出原因，用法错误返回 `2`。要启动的进程命令无法执行时同样返回 `1`，即使重启策略已安排稍后自动重试（此时错误信息会注明）。`ctl stop` 停止的进程期望状态变为 `DOWN`，不会被自动重启，直到再次 `ctl start`。注意 `procctl stop` 与 `procctl ctl stop <name>` 的区别：前者停止控制器和全部受管进程，后者只停止一个进程。
 
 ### 配置重载
 
@@ -349,7 +351,9 @@ procctl install | uninstall
 
 `reload` 最长等待约 5 分钟。产品登记为系统服务时同样可用：它只通过本机 RPC 通知运行中的控制器，不经过服务管理器。
 
-在管理员/root 权限下运行 `install`：Windows 注册 Automatic Windows Service，Linux 安装并 enable `procctl-<目录名>.service`。一台机器部署多个产品时，每个产品应使用独立目录、配置、数据目录和服务名（注意服务名由根目录最后一级目录名生成，安装前会检查重名冲突，不同父路径下的同名目录也会映射为同一服务名）。
+在管理员/root 权限下运行 `install`：Windows 注册 Automatic Windows Service，Linux 安装并 enable `procctl-<目录名>.service`。一台机器部署多个产品时，每个产品应使用独立目录、配置、数据目录和服务名（注意服务名由根目录最后一级目录名生成，安装前会检查重名冲突，不同父路径下的同名目录也会映射为同一服务名）。目录名含中文等非 ASCII 字符时，服务名末尾会追加由目录名计算的 8 位摘要，例如 `procctl-product-xxxxxxxx`，以 `install` 输出的名字为准；早期版本为这类目录安装的服务不带摘要，仍可正常识别和卸载。
+
+`uninstall` 只卸载登记给当前产品目录的服务。同名服务登记的是另一个目录时会报错并给出那个目录，不做任何改动；确实要卸载它时用 `--workdir <目录>` 指定。
 
 产品目录登记为服务后，后台控制器应由服务管理器启动。`procctl start`、`procctl restart`（以及 `scripts/` 下的 start、restart 脚本）不会再自行拉起独立的守护进程，而是报错并提示改用 `net start`/`net stop`（Windows）或 `systemctl start`/`systemctl restart`（Linux）。否则服务会显示已停止，实际却有一个不受服务管理器管理、以当前用户身份运行的控制器占着实例锁，开机自启和服务启停都会失效。`restart` 的判断发生在停止之前，不会把产品留在停止状态；`procctl stop` 和 `procctl status` 不受影响。需要恢复手动管理时先执行 `procctl uninstall`。
 

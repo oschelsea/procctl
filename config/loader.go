@@ -98,8 +98,14 @@ func (l *ConfigLoader) resolveNodePlaceholders(node *yaml.Node) error {
 		}
 	case yaml.MappingNode, yaml.SequenceNode:
 		for _, child := range node.Content {
+			hadPlaceholder := child.Kind == yaml.ScalarNode && strings.Contains(child.Value, "${")
 			if err := l.resolveNodePlaceholders(child); err != nil {
 				return err
+			}
+			// 列表中的占位符解析为空串（或 null、~）时仍是一个元素：解码器会丢弃列表里的空值，
+			// 使后面的参数整体前移。映射中的值不受影响，解析为空仍表示“未配置”，取默认值。
+			if node.Kind == yaml.SequenceNode && hadPlaceholder && child.ShortTag() == "!!null" {
+				child.Tag = "!!str"
 			}
 		}
 	}

@@ -117,7 +117,7 @@ func TestTerminateDoesNotWaitWhenShutdownCommandCannotRun(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { killProcessTreeByPid(handle.PID) })
+	t.Cleanup(func() { killProcessTree(newTreeMember(handle.PID)) })
 
 	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 	defer cancel()
@@ -146,7 +146,7 @@ func TestTerminateStillWaitsWhenShutdownCommandExitsNonZero(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { killProcessTreeByPid(handle.PID) })
+	t.Cleanup(func() { killProcessTree(newTreeMember(handle.PID)) })
 
 	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 	defer cancel()
@@ -245,7 +245,7 @@ func TestRunnerArchivesOversizedOutputOnStart(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		killProcessTreeByPid(handle.PID)
+		killProcessTree(newTreeMember(handle.PID))
 		waitLeftoverExit(handle, 5*time.Second)
 	})
 

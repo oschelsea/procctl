@@ -28,6 +28,8 @@ type ProcessExit struct {
 type ProcessHandle struct {
 	Generation uint64
 	PID        int
+	// createTime 是操作系统报告的主进程创建时间，与 PID 一起构成进程身份；0 表示启动时未能读取。
+	createTime int64
 	cmd        *exec.Cmd
 	closers    []io.Closer
 	waitOnce   sync.Once
@@ -99,6 +101,7 @@ func (r *OSProcessRunner) Start(spec config.ProcessSpec, generation uint64) (*Pr
 	handle := &ProcessHandle{
 		Generation: generation,
 		PID:        cmd.Process.Pid,
+		createTime: processCreateTime(cmd.Process.Pid),
 		cmd:        cmd,
 		closers:    closers,
 		done:       make(chan struct{}),
@@ -145,7 +148,7 @@ func (r *OSProcessRunner) Terminate(ctx context.Context, spec config.ProcessSpec
 	}
 
 	treeCtx, stopTreeWait := treeWaitContext(ctx, handle, leftoverTreeGrace)
-	terminateProcessTree(treeCtx, handle.PID, signalGrace)
+	terminateProcessTree(treeCtx, treeMember{pid: handle.PID, createTime: handle.createTime}, signalGrace)
 	stopTreeWait()
 	if handleExited(handle) {
 		return nil

@@ -96,8 +96,8 @@ func TestTerminateSkipsGracefulWaitWhenTreeCannotBeSignaled(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer killProcessTreeByPid(handle.PID)
-	if requestTreeClose(handle.PID) {
+	defer killProcessTree(newTreeMember(handle.PID))
+	if requestClose(taskkill([]int{handle.PID}, "/T")) {
 		t.Fatal("a CREATE_NO_WINDOW process unexpectedly accepted a window close request")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

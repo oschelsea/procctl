@@ -3,6 +3,7 @@
 package service
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -140,13 +141,15 @@ func LookupRegistration(workdir string) (Registration, bool) {
 	if err != nil {
 		return Registration{}, false
 	}
-	serviceName := productServiceName(absDir)
-	commandLine, ok := queryServiceCommandLine(serviceName)
-	if !ok {
-		return Registration{}, false
-	}
-	serviceDir, ok := workdirFromServiceCommandLine(commandLine)
-	if !ok || !sameProductDir(serviceDir, absDir) {
+	serviceName, err := findOwnService(absDir, func(name string) (string, bool, error) {
+		commandLine, ok := queryServiceCommandLine(name)
+		if !ok {
+			return "", false, nil
+		}
+		dir, _ := workdirFromServiceCommandLine(commandLine)
+		return dir, true, nil
+	})
+	if err != nil {
 		return Registration{}, false
 	}
 	return Registration{
@@ -179,6 +182,26 @@ func queryServiceCommandLine(serviceName string) (string, bool) {
 		return "", false
 	}
 	return cfg.BinaryPathName, true
+}
+
+// registeredOwner 通过已连接的服务管理器查询服务登记的产品目录，供安装与卸载使用。
+func registeredOwner(m *mgr.Mgr) serviceOwner {
+	return func(name string) (string, bool, error) {
+		s, err := m.OpenService(name)
+		if errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
+			return "", false, nil
+		}
+		if err != nil {
+			return "", false, err
+		}
+		defer s.Close()
+		cfg, err := s.Config()
+		if err != nil {
+			return "", true, err
+		}
+		dir, _ := workdirFromServiceCommandLine(cfg.BinaryPathName)
+		return dir, true, nil
+	}
 }
 
 // workdirFromServiceCommandLine 从 install 登记的服务命令行中取出 --workdir 指向的产品目录。
@@ -265,9 +288,11 @@ func RunInstallOperation(configFile, workdir string) int {
 	}
 	defer m.Disconnect()
 
-	if s, err := m.OpenService(serviceName); err == nil {
-		s.Close()
-		fmt.Printf("服务已存在: %s\n", serviceName)
+	if existing, err := findOwnService(absDir, registeredOwner(m)); err == nil {
+		fmt.Printf("服务已存在: %s\n", existing)
+		return 1
+	} else if !errors.Is(err, errServiceNotFound) {
+		fmt.Fprintln(os.Stderr, "错误：无法使用服务名 "+serviceName+":", err)
 		return 1
 	}
 
@@ -317,7 +342,6 @@ func RunUninstallOperation(workdir string) int {
 		fmt.Fprintln(os.Stderr, "错误：无法获取产品目录:", err)
 		return 1
 	}
-	serviceName := productServiceName(absDir)
 
 	m, err := mgr.Connect()
 	if err != nil {
@@ -326,9 +350,15 @@ func RunUninstallOperation(workdir string) int {
 	}
 	defer m.Disconnect()
 
+	// 只卸载登记给本目录的服务：另一个同名目录的产品会使用同一个服务名。
+	serviceName, err := findOwnService(absDir, registeredOwner(m))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "错误：未卸载任何服务:", err)
+		return 1
+	}
 	s, err := m.OpenService(serviceName)
 	if err != nil {
-		fmt.Println("服务不存在: " + serviceName)
+		fmt.Fprintln(os.Stderr, "错误：打开服务失败:", err)
 		return 1
 	}
 	defer s.Close()

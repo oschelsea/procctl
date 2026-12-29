@@ -19,22 +19,52 @@ func setupSysProcAttr(cmd *exec.Cmd, _ bool) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 }
 
-// terminateProcessTree 向 pid 领导的进程组发信号终止整棵进程树
-// （本控制器启动的进程均以 Setpgid 成为进程组组长）。
+// terminateProcessTree 向 root 所在的进程组发信号终止整棵进程树
+// （本控制器启动的进程均以 Setpgid 成为进程组组长，子孙进程默认留在同一个组里）。
 // 先 SIGTERM 优雅终止，在 grace 内等待整个进程组退出；grace 用尽或 ctx 取消后仍有存活进程则 SIGKILL 强杀。
-func terminateProcessTree(ctx context.Context, pid int, grace time.Duration) {
-	if pid <= 0 {
+func terminateProcessTree(ctx context.Context, root treeMember, grace time.Duration) {
+	target := signalTarget(root)
+	if target == 0 {
 		return
 	}
-	slog.Info(fmt.Sprintf("准备终止进程组 pid=%d，优雅等待上限 %s", pid, grace))
+	slog.Info(fmt.Sprintf("准备终止进程组 pid=%d，信号目标 %d，优雅等待上限 %s", root.pid, target, grace))
 
-	_ = syscall.Kill(-pid, syscall.SIGTERM)
+	_ = syscall.Kill(target, syscall.SIGTERM)
 
-	if waitTreeGone(ctx, func() bool { return isProcessGroupAlive(pid) }, grace) {
+	if waitTreeGone(ctx, func() bool { return signalable(target) }, grace) {
 		return
 	}
-	slog.Warn(fmt.Sprintf("强制终止进程组: pid=%d", pid))
-	_ = syscall.Kill(-pid, syscall.SIGKILL)
+	slog.Warn(fmt.Sprintf("强制终止进程组: pid=%d，信号目标 %d", root.pid, target))
+	_ = syscall.Kill(target, syscall.SIGKILL)
+}
+
+// signalTarget 返回终止以 root 为根的进程树时 kill 的目标：负数表示进程组，正数表示单个进程，
+// 0 表示已经没有需要终止的进程。
+//
+// 实例的主进程就是进程组组长。上次运行登记的残留子进程（见 PidRecord.Leftovers）则不是：
+// 它们仍留在已退出的主进程的组里，向 -pid 发信号只会得到 ESRCH，必须先查出所在的组。
+func signalTarget(root treeMember) int {
+	if root.pid <= 0 {
+		return 0
+	}
+	if root.createTime != 0 {
+		// 该 PID 已属于另一个进程：进程组非空期间其组 ID 不会被复用，说明原来的组已全部退出。
+		if current := processCreateTime(root.pid); current != 0 && !sameCreateTime(root.createTime, current) {
+			return 0
+		}
+	}
+	if isProcessGroupAlive(root.pid) {
+		return -root.pid
+	}
+	group, err := syscall.Getpgid(root.pid)
+	if err != nil {
+		return 0
+	}
+	// 与控制器同组时不能按组发信号，否则会终止控制器自己。
+	if group <= 1 || group == syscall.Getpgrp() {
+		return root.pid
+	}
+	return -group
 }
 
 // isProcessGroupAlive 检查以 pid 为组长的进程组中是否仍有进程存活。
@@ -42,8 +72,13 @@ func isProcessGroupAlive(pid int) bool {
 	if pid <= 0 {
 		return false
 	}
-	// 向 -pid 发送信号 0：若进程组中仍有至少一个存活进程，返回 nil 或 EPERM；若进程组已全部退出则返回 ESRCH
-	err := syscall.Kill(-pid, 0)
+	return signalable(-pid)
+}
+
+// signalable 检查 kill 的目标是否仍存在。target 为负数时表示进程组。
+func signalable(target int) bool {
+	// 发送信号 0：目标（进程组中至少一个成员）存在时返回 nil 或 EPERM，全部退出后返回 ESRCH
+	err := syscall.Kill(target, 0)
 	return err == nil || err == syscall.EPERM
 }
 
@@ -81,7 +116,7 @@ func collectLeftoverMembers(leaderPID int, leaderCreateTime int64) []treeMember 
 // terminateLeftoverTree 终止残留成员所在的进程组。
 // 调用方已确认至少有一个采集时的成员仍然存活：进程组非空期间其组 ID 不会被系统复用，按组发信号是安全的。
 func terminateLeftoverTree(ctx context.Context, leaderPID int, _ []treeMember, grace time.Duration) {
-	terminateProcessTree(ctx, leaderPID, grace)
+	terminateProcessTree(ctx, treeMember{pid: leaderPID}, grace)
 }
 
 // killProcessGracefully 向进程发送 SIGTERM 信号。

@@ -3,6 +3,7 @@
 package service
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -30,13 +31,8 @@ func LookupRegistration(workdir string) (Registration, bool) {
 	if err != nil {
 		return Registration{}, false
 	}
-	serviceName := productServiceName(absDir)
-	unit, err := os.ReadFile(filepath.Join(systemdUnitDir, serviceName+".service"))
+	serviceName, err := findOwnService(absDir, systemdOwner(systemdUnitDir))
 	if err != nil {
-		return Registration{}, false
-	}
-	unitDir, ok := systemdUnitWorkingDirectory(string(unit))
-	if !ok || !sameProductDir(unitDir, absDir) {
 		return Registration{}, false
 	}
 	return Registration{
@@ -44,6 +40,21 @@ func LookupRegistration(workdir string) (Registration, bool) {
 		StartHint:   "systemctl start " + serviceName,
 		RestartHint: "systemctl restart " + serviceName,
 	}, true
+}
+
+// systemdOwner 从 unitDir 中的 unit 文件查询服务登记的产品目录。
+func systemdOwner(unitDir string) serviceOwner {
+	return func(name string) (string, bool, error) {
+		unit, err := os.ReadFile(filepath.Join(unitDir, name+".service"))
+		if os.IsNotExist(err) {
+			return "", false, nil
+		}
+		if err != nil {
+			return "", false, err
+		}
+		dir, _ := systemdUnitWorkingDirectory(string(unit))
+		return dir, true, nil
+	}
 }
 
 // RunInstallOperation 安装 Linux systemd 开机自启服务（需要 root 权限）。
@@ -94,6 +105,14 @@ func RunInstallOperation(configFile, workdir string) int {
 
 	serviceName := productServiceName(absDir)
 	unitPath := filepath.Join(systemdUnitDir, serviceName+".service")
+	if existing, err := findOwnService(absDir, systemdOwner(systemdUnitDir)); err == nil {
+		fmt.Printf("服务已存在: %s\n", existing)
+		return 1
+	} else if !errors.Is(err, errServiceNotFound) {
+		fmt.Fprintln(os.Stderr, "错误：无法使用服务名 "+serviceName+":", err)
+		return 1
+	}
+	// 失效的符号链接读不到内容，但名字同样已被占用。
 	if _, err := os.Lstat(unitPath); err == nil {
 		fmt.Printf("服务已存在: %s\n", serviceName)
 		return 1
@@ -145,7 +164,15 @@ func RunUninstallOperation(workdir string) int {
 		return 1
 	}
 
-	serviceName := productServiceName(absDir)
+	// 只卸载登记给本目录的服务：另一个同名目录的产品会使用同一个服务名。
+	serviceName, err := findOwnService(absDir, systemdOwner(systemdUnitDir))
+	if errors.Is(err, errServiceNotFound) {
+		// unit 文件已不在：仍执行一遍，清理上次卸载中断留下的启用状态。
+		serviceName = productServiceName(absDir)
+	} else if err != nil {
+		fmt.Fprintln(os.Stderr, "错误：未卸载任何服务:", err)
+		return 1
+	}
 	unitPath := filepath.Join(systemdUnitDir, serviceName+".service")
 
 	if out, err := exec.Command("systemctl", "disable", "--now", serviceName).CombinedOutput(); err != nil {

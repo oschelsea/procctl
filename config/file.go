@@ -1,12 +1,13 @@
 package config
 
 import (
-	"bytes"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strconv"
 	"strings"
@@ -161,16 +162,105 @@ type cleanupFile struct {
 	ByPort              bool     `yaml:"byPort"`
 }
 
+// decodeKnownFields 从节点树严格解码到 out（结构体指针）：出现未定义的字段时报错。
+// yaml.Node.Decode 没有 Decoder.KnownFields 的对应选项，未知字段在这里自行检查，报错格式与其一致。
+func decodeKnownFields(root *yaml.Node, out any) error {
+	checker := unknownFieldChecker{visited: map[nodeWithType]bool{}}
+	checker.check(root, reflect.TypeOf(out).Elem())
+	problems := checker.problems
+	if err := root.Decode(out); err != nil {
+		var typeErr *yaml.TypeError
+		if !errors.As(err, &typeErr) {
+			return err
+		}
+		problems = append(problems, typeErr.Errors...)
+	}
+	if len(problems) > 0 {
+		return &yaml.TypeError{Errors: problems}
+	}
+	return nil
+}
+
+type nodeWithType struct {
+	node *yaml.Node
+	typ  reflect.Type
+}
+
+// unknownFieldChecker 对照目标类型检查节点树中的字段名。
+type unknownFieldChecker struct {
+	problems []string
+	// visited 使被多处引用的锚点只报告一次，也避免自引用的锚点造成无限递归。
+	visited map[nodeWithType]bool
+}
+
+var yamlUnmarshalerType = reflect.TypeOf((*yaml.Unmarshaler)(nil)).Elem()
+
+func (c *unknownFieldChecker) check(node *yaml.Node, typ reflect.Type) {
+	for typ.Kind() == reflect.Pointer {
+		typ = typ.Elem()
+	}
+	key := nodeWithType{node, typ}
+	// 自行解码的类型（时长、大小）没有子字段；节点种类与类型不符的情况由解码报告。
+	if node == nil || c.visited[key] || reflect.PointerTo(typ).Implements(yamlUnmarshalerType) {
+		return
+	}
+	c.visited[key] = true
+	switch {
+	case node.Kind == yaml.AliasNode:
+		c.check(node.Alias, typ)
+	case node.Kind == yaml.SequenceNode && typ.Kind() == reflect.Slice:
+		for _, item := range node.Content {
+			c.check(item, typ.Elem())
+		}
+	case node.Kind == yaml.MappingNode && typ.Kind() == reflect.Struct:
+		for i := 0; i+1 < len(node.Content); i += 2 {
+			name, value := node.Content[i], node.Content[i+1]
+			if name.ShortTag() == "!!merge" {
+				c.checkMerge(value, typ)
+				continue
+			}
+			if name.Kind == yaml.AliasNode {
+				name = name.Alias
+			}
+			if name.Kind != yaml.ScalarNode || name.ShortTag() == "!!null" {
+				continue // 不是有效的字段名
+			}
+			field, ok := yamlField(typ, name.Value)
+			if !ok {
+				c.problems = append(c.problems, fmt.Sprintf("line %d: field %s not found in type %s", node.Content[i].Line, name.Value, typ))
+				continue
+			}
+			c.check(value, field)
+		}
+	}
+}
+
+// checkMerge 检查合并键（<<: *anchor 或 <<: [*a, *b]）引入的字段。
+func (c *unknownFieldChecker) checkMerge(value *yaml.Node, typ reflect.Type) {
+	if value.Kind != yaml.SequenceNode {
+		c.check(value, typ)
+		return
+	}
+	for _, item := range value.Content {
+		c.check(item, typ)
+	}
+}
+
+// yamlField 返回结构体中以 name 为 yaml 名称的字段的类型。
+func yamlField(typ reflect.Type, name string) (reflect.Type, bool) {
+	for i := 0; i < typ.NumField(); i++ {
+		if field := typ.Field(i); field.Tag.Get("yaml") == name {
+			return field.Type, true
+		}
+	}
+	return nil, false
+}
+
 // decodeFile 严格解码嵌套格式配置并构建不可变运行时配置。
 func (l *ConfigLoader) decodeFile(root *yaml.Node, baseDir string) (*ControllerConfig, error) {
-	data, err := yaml.Marshal(root)
-	if err != nil {
-		return nil, fmt.Errorf("解析配置文件失败: %w", err)
-	}
-	decoder := yaml.NewDecoder(bytes.NewReader(data))
-	decoder.KnownFields(true)
+	// 直接从节点树解码，不重新序列化：节点带有源文件的行号，报错才能指到用户文件中的位置。
 	var raw fileConfig
-	if err := decoder.Decode(&raw); err != nil {
+	if err := decodeKnownFields(root, &raw); err != nil {
 		return nil, fmt.Errorf("解析配置文件失败: %w", err)
 	}
 	if raw.Version != CurrentVersion {

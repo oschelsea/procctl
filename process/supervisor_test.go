@@ -72,7 +72,7 @@ func (r *controlledTerminateRunner) Terminate(ctx context.Context, spec config.P
 		}
 	}
 	if r.kill {
-		killProcessTreeByPid(handle.PID)
+		killProcessTree(newTreeMember(handle.PID))
 	}
 	return r.err
 }

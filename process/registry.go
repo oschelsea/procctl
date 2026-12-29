@@ -57,8 +57,12 @@ func NewPidRegistry(path string) *PidRegistry {
 	if err == nil {
 		if err := json.Unmarshal(data, &r.records); err != nil {
 			slog.Warn("PID 注册表文件损坏，将重建", "path", path, "err", err)
-			r.records = map[string]PidRecord{}
+			r.records = nil
 		}
+	}
+	// 内容为 null 的文件能成功解析，但得到的是 nil map。
+	if r.records == nil {
+		r.records = map[string]PidRecord{}
 	}
 	return r
 }

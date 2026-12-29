@@ -440,16 +440,16 @@ func (s *ProcessSupervisor) forceKillCurrent() {
 	if s.handle == nil {
 		return
 	}
-	pid := s.handle.PID
-	slog.Warn("关闭流程兜底：强制终止进程", "name", s.spec.Name, "pid", pid)
+	root := treeMember{pid: s.handle.PID, createTime: s.instanceCreateTime}
+	slog.Warn("关闭流程兜底：强制终止进程", "name", s.spec.Name, "pid", root.pid)
 	s.cancelHealth()
 	s.cancelTerminate()
 	s.terminateRun = false
 	s.workers.Add(1)
-	go func(targetPID int) {
+	go func() {
 		defer s.workers.Done()
-		killProcessTreeByPid(targetPID)
-	}(pid)
+		killProcessTree(root)
+	}()
 }
 
 func (s *ProcessSupervisor) handleWaitDependency(reply chan error) {
@@ -728,7 +728,6 @@ func (s *ProcessSupervisor) handleExit(event processExitEvent) {
 	} else {
 		s.health = HealthUnknown
 	}
-	s.completeWaiters(&s.stopWaiters, nil)
 	if expected {
 		slog.Info("进程已停止", "name", s.spec.Name, "displayName", s.spec.DisplayName, "pid", exitedPID, "exitCode", event.exit.Code)
 	} else {
@@ -743,12 +742,16 @@ func (s *ProcessSupervisor) handleExit(event processExitEvent) {
 		s.phase = PhaseStopped
 		s.lastError = ""
 		s.nextRestart = time.Time{}
-		s.failWaiters(&s.restartWaiters, ErrOperationSuperseded)
-		s.failWaiters(&s.startWaiters, ErrOperationSuperseded)
 		s.updatedAt = time.Now()
 		s.publish()
+		// 先发布状态再应答：调用方收到结果后紧接着就会查询状态，不能还看到 STOPPING 与旧 PID。
+		s.completeWaiters(&s.stopWaiters, nil)
+		s.failWaiters(&s.restartWaiters, ErrOperationSuperseded)
+		s.failWaiters(&s.startWaiters, ErrOperationSuperseded)
 		return
 	}
+	// 停止之后又收到了启动或重启：实例确已退出，停止的调用方不必再等新实例启动。
+	s.completeWaiters(&s.stopWaiters, nil)
 
 	if s.manualRestart {
 		s.manualRestart = false

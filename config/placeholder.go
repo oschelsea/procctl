@@ -193,10 +193,13 @@ func (r *PlaceholderResolver) findLatestSemanticVersion(directory, prefix, suffi
 	return versions[len(versions)-1].String()
 }
 
-// semanticVersion 语义版本号，支持四段式。
+// semanticVersion 语义版本号，支持三段式与四段式。
 type semanticVersion struct {
-	major, minor, patch, revision int
-	hasRevision                   bool
+	// text 是文件名中的原文。解析结果要拼回真实存在的文件名，因此不能由数值重新格式化：
+	// 按日期编号的 2024.01.15 会丢掉前导零。
+	text string
+	// parts 是去掉前导零的各段数字。以文本保存，段长不受整数范围限制（如 20240115103000123456）。
+	parts []string
 }
 
 func parseSemanticVersion(s string) (semanticVersion, error) {
@@ -204,40 +207,39 @@ func parseSemanticVersion(s string) (semanticVersion, error) {
 	if m == nil {
 		return semanticVersion{}, fmt.Errorf("无效的语义版本格式: %s", s)
 	}
-	v := semanticVersion{}
-	v.major, _ = strconv.Atoi(m[1])
-	v.minor, _ = strconv.Atoi(m[2])
-	v.patch, _ = strconv.Atoi(m[3])
-	if m[4] != "" {
-		v.revision, _ = strconv.Atoi(m[4])
-		v.hasRevision = true
+	v := semanticVersion{text: s}
+	for _, part := range m[1:] {
+		if part == "" {
+			continue // 三段式没有第四段
+		}
+		v.parts = append(v.parts, strings.TrimLeft(part, "0"))
 	}
 	return v, nil
 }
 
 func (v semanticVersion) less(o semanticVersion) bool {
-	if v.major != o.major {
-		return v.major < o.major
+	for i := 0; i < len(v.parts) && i < len(o.parts); i++ {
+		if c := compareDigits(v.parts[i], o.parts[i]); c != 0 {
+			return c < 0
+		}
 	}
-	if v.minor != o.minor {
-		return v.minor < o.minor
+	// 前三段相同：四段式大于三段式（1.2.3 < 1.2.3.0）。
+	if len(v.parts) != len(o.parts) {
+		return len(v.parts) < len(o.parts)
 	}
-	if v.patch != o.patch {
-		return v.patch < o.patch
-	}
-	if v.revision != o.revision {
-		return v.revision < o.revision
-	}
-	// 四段式 1.2.3.0 与三段式 1.2.3 数值相等，保持稳定性
-	return !v.hasRevision && o.hasRevision
+	// 数值相等、写法不同（1.2.3 与 1.02.3）：按原文排序，使选择结果固定。
+	return v.text < o.text
 }
 
-func (v semanticVersion) String() string {
-	if v.hasRevision {
-		return fmt.Sprintf("%d.%d.%d.%d", v.major, v.minor, v.patch, v.revision)
+// compareDigits 比较两个不含前导零的非负整数文本。
+func compareDigits(a, b string) int {
+	if len(a) != len(b) {
+		return len(a) - len(b)
 	}
-	return fmt.Sprintf("%d.%d.%d", v.major, v.minor, v.patch)
+	return strings.Compare(a, b)
 }
+
+func (v semanticVersion) String() string { return v.text }
 
 // resolveBoolean 解析布尔类型的环境变量。
 func (r *PlaceholderResolver) resolveBoolean(key string, defaultValue bool) bool {

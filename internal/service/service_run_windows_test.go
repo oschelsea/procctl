@@ -1,0 +1,223 @@
+//go:build windows
+
+package service
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gofrs/flock"
+	"golang.org/x/sys/windows/svc"
+
+	"procctl/internal/app"
+	"procctl/model"
+	"procctl/process"
+)
+
+// 本文件不向服务管理器登记任何服务：生命周期回调用通道驱动，安装只覆盖登记之前的检查。
+
+func TestServiceHelperProcess(t *testing.T) {
+	if os.Getenv("GO_SERVICE_HELPER") == "1" {
+		time.Sleep(5 * time.Minute)
+		os.Exit(0)
+	}
+}
+
+func writeServiceConfig(t *testing.T, dir string) string {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "processes.yml")
+	content := fmt.Sprintf(`version: 2
+processes:
+  - name: web
+    exec: {command: '%s', args: ['-test.run=^TestServiceHelperProcess$'], environment: {GO_SERVICE_HELPER: '1'}}
+    restart: {policy: never}
+    health: {type: disabled}
+    shutdown: {timeout: 200ms}
+`, exe)
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func nextStatus(t *testing.T, statuses <-chan svc.Status) svc.Status {
+	t.Helper()
+	select {
+	case status := <-statuses:
+		return status
+	case <-time.After(20 * time.Second):
+		t.Fatal("the service did not report a status")
+		return svc.Status{}
+	}
+}
+
+// SCM 停止、关机以及 procctl stop（RPC）都要走同一条优雅关闭路径：先报告 StopPending，停完受管进程再返回 0。
+func TestServiceHandlerLifecycle(t *testing.T) {
+	for name, stop := range map[string]func(*app.ControllerRuntime, chan<- svc.ChangeRequest){
+		"scm stop":        func(_ *app.ControllerRuntime, r chan<- svc.ChangeRequest) { r <- svc.ChangeRequest{Cmd: svc.Stop} },
+		"system shutdown": func(_ *app.ControllerRuntime, r chan<- svc.ChangeRequest) { r <- svc.ChangeRequest{Cmd: svc.Shutdown} },
+		"procctl stop":    func(rt *app.ControllerRuntime, _ chan<- svc.ChangeRequest) { rt.RequestShutdown("RPC") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			rt, err := app.NewControllerRuntime(writeServiceConfig(t, dir), dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(rt.DoShutdown)
+			requests, statuses := make(chan svc.ChangeRequest), make(chan svc.Status, 16)
+			type result struct {
+				specific bool
+				code     uint32
+			}
+			done := make(chan result, 1)
+			go func() {
+				specific, code := (&procctlServiceHandler{rt: rt}).Execute(nil, requests, statuses)
+				done <- result{specific, code}
+			}()
+			if got := nextStatus(t, statuses); got.State != svc.StartPending {
+				t.Fatalf("first status = %+v", got)
+			}
+			if got := nextStatus(t, statuses); got.State != svc.Running || got.Accepts&svc.AcceptStop == 0 || got.Accepts&svc.AcceptShutdown == 0 {
+				t.Fatalf("second status = %+v", got)
+			}
+			// 查询与未支持的控制码都要原样回报当前状态，不能影响运行。
+			for _, command := range []svc.Cmd{svc.Interrogate, svc.Pause} {
+				current := svc.Status{State: svc.Running, CheckPoint: 7}
+				requests <- svc.ChangeRequest{Cmd: command, CurrentStatus: current}
+				if got := nextStatus(t, statuses); got != current {
+					t.Fatalf("command %d: status = %+v", command, got)
+				}
+			}
+			pid := waitManagedPid(t, dir)
+			stop(rt, requests)
+			if got := nextStatus(t, statuses); got.State != svc.StopPending || got.WaitHint == 0 || got.CheckPoint == 0 {
+				t.Fatalf("status while stopping = %+v", got)
+			}
+			select {
+			case got := <-done:
+				if got.specific || got.code != 0 {
+					t.Errorf("Execute = %+v, want a clean exit", got)
+				}
+			case <-time.After(20 * time.Second):
+				t.Fatal("the service did not stop")
+			}
+			if model.IsPidAlive(pid) {
+				t.Errorf("managed process %d survived the service", pid)
+			}
+			if st := app.ReadControllerStatus(dir); st == nil || st.State != "STOPPED" {
+				t.Errorf("final status = %+v", st)
+			}
+		})
+	}
+}
+
+// waitManagedPid 从 PID 注册表读取受管进程的 PID；服务异步启动受管进程，需要等待登记出现。
+func waitManagedPid(t *testing.T, dir string) int {
+	t.Helper()
+	for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		if record, ok := process.NewPidRegistry(filepath.Join(dir, app.PidRegistryFileName)).Get("web"); ok && record.Pid > 0 {
+			return record.Pid
+		}
+	}
+	t.Fatal("the service did not start its processes")
+	return 0
+}
+
+// 服务进程起不来时必须以非零码退出，让服务管理器执行恢复策略；失败后不留下锁与受管进程。
+func TestRunServiceFailures(t *testing.T) {
+	broken := filepath.Join(t.TempDir(), "broken.yml")
+	if err := os.WriteFile(broken, []byte("version: 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	blocked := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(blocked, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if code := RunService(broken, t.TempDir()); code != 1 {
+		t.Errorf("broken config: %d", code)
+	}
+	if code := RunService(broken, blocked); code != 1 {
+		t.Errorf("data directory cannot be created: %d", code)
+	}
+
+	dir := t.TempDir()
+	configFile := writeServiceConfig(t, dir)
+	dataDir := filepath.Join(dir, "data")
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	lock := flock.New(filepath.Join(dataDir, app.LockFileName))
+	if locked, err := lock.TryLock(); err != nil || !locked {
+		t.Fatalf("lock: %v %v", locked, err)
+	}
+	if code := RunService(configFile, dir); code != 1 {
+		t.Errorf("instance already running: %d", code)
+	}
+	_ = lock.Unlock()
+	// 不是由服务管理器启动的：svc.Run 报错，退出码非零。
+	if code := RunService(configFile, dir); code != 1 {
+		t.Errorf("outside the service manager: %d", code)
+	}
+	if locked, err := lock.TryLock(); err != nil || !locked {
+		t.Errorf("instance lock is still held: %v %v", locked, err)
+	}
+	_ = lock.Unlock()
+	if records := process.NewPidRegistry(filepath.Join(dataDir, app.PidRegistryFileName)).All(); len(records) != 0 {
+		t.Errorf("processes left behind: %+v", records)
+	}
+}
+
+func captureServiceStderr(t *testing.T, fn func()) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "stderr")
+	file, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	previous := os.Stderr
+	os.Stderr = file
+	fn()
+	os.Stderr = previous
+	_ = file.Close()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
+// 产品目录或配置文件无效时，在联系服务管理器之前就拒绝安装。
+func TestInstallRejectsInvalidPaths(t *testing.T) {
+	dir := t.TempDir()
+	missing := filepath.Join(dir, "missing")
+	file := writeServiceConfig(t, dir)
+	for name, tc := range map[string]struct{ config, workdir, want string }{
+		"missing directory": {file, missing, "产品目录不存在"}, "directory is a file": {file, file, "产品目录不存在"},
+		"missing config": {missing, dir, "配置文件不存在"}, "config is a directory": {dir, dir, "配置文件不存在"},
+	} {
+		var code int
+		stderr := captureServiceStderr(t, func() { code = RunInstallOperation(tc.config, tc.workdir) })
+		if code != 1 || !strings.Contains(stderr, tc.want) {
+			t.Errorf("%s: code %d, stderr %q", name, code, stderr)
+		}
+	}
+}
+
+// 未登记过的目录：无论是否有管理员权限，卸载都以非零码结束。
+func TestUninstallOfUnregisteredProduct(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), fmt.Sprintf("procctl-unregistered-%d", time.Now().UnixNano()))
+	var code int
+	captureServiceStderr(t, func() { code = RunUninstallOperation(dir) })
+	if code != 1 {
+		t.Fatalf("exit code = %d, want 1", code)
+	}
+}

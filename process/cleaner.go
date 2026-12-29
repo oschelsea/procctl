@@ -75,29 +75,29 @@ func (c *ProcessCleaner) CleanupSpecs(specs []config.ProcessSpec) {
 }
 
 func (c *ProcessCleaner) cleanupSpec(spec config.ProcessSpec, snapshot *systemSnapshot) {
-	pids := map[int]string{}
+	orphans := map[int]orphanProcess{}
 	if rec, ok := c.registry.Get(spec.Name); ok {
-		for _, pid := range c.confirmedRecordPids(rec, &spec) {
-			pids[pid] = sourceRegistry
+		for _, member := range c.confirmedRecordMembers(rec, &spec) {
+			orphans[member.pid] = orphanProcess{member, sourceRegistry}
 		}
-		if len(pids) == 0 {
+		if len(orphans) == 0 {
 			c.registry.Remove(spec.Name)
 		}
 	}
 	for _, pid := range snapshot.processesMatching(spec.Cleanup.CommandLineKeywords) {
-		if _, exists := pids[pid]; !exists {
-			pids[pid] = sourceKeyword
+		if _, exists := orphans[pid]; !exists {
+			orphans[pid] = orphanProcess{newTreeMember(pid), sourceKeyword}
 		}
 	}
 	if spec.Health.Type != config.HealthDisabled {
 		if _, portText, err := net.SplitHostPort(spec.Health.Address); err == nil {
 			if port, parseErr := strconv.Atoi(portText); parseErr == nil && port > 0 {
 				for _, pid := range snapshot.listeningPids(port) {
-					if _, exists := pids[pid]; exists {
+					if _, exists := orphans[pid]; exists {
 						continue
 					}
 					if spec.Cleanup.ByPort {
-						pids[pid] = sourcePort
+						orphans[pid] = orphanProcess{newTreeMember(pid), sourcePort}
 					} else {
 						slog.Warn("端口上存在未知监听进程，为避免误杀已跳过", "name", spec.Name, "port", port, "pid", pid)
 					}
@@ -105,14 +105,24 @@ func (c *ProcessCleaner) cleanupSpec(spec config.ProcessSpec, snapshot *systemSn
 			}
 		}
 	}
-	c.terminateLeftovers(spec, pids)
+	c.terminateOrphans(spec, orphans)
 }
 
-// terminateLeftovers 终止已确认的遗留进程：先执行 shutdown.command（如有）并等待其生效，
-// 仍存活的再按来源终止。
-func (c *ProcessCleaner) terminateLeftovers(spec config.ProcessSpec, pids map[int]string) {
+// orphanProcess 一个待终止的遗留进程：确认时的身份与来源。
+// 等待优雅退出期间原进程可能退出、PID 被复用，之后的每一步都按身份判断它是否仍在运行。
+type orphanProcess struct {
+	treeMember
+	source string
+}
+
+// terminateOrphans 终止已确认的遗留进程：先执行 shutdown.command（如有）并等待其生效，
+// 仍存活的再按来源终止。登记的进程全部退出后移除登记。
+func (c *ProcessCleaner) terminateOrphans(spec config.ProcessSpec, orphans map[int]orphanProcess) {
+	if len(orphans) == 0 {
+		return
+	}
 	signalGrace := spec.Shutdown.Timeout
-	if len(pids) > 0 && spec.Shutdown.Command != "" {
+	if spec.Shutdown.Command != "" {
 		gracefulDeadline := time.Now().Add(spec.Shutdown.Timeout)
 		ctx, cancel := context.WithTimeout(context.Background(), spec.Shutdown.Timeout)
 		requested := runShutdownCommand(ctx, spec)
@@ -120,58 +130,67 @@ func (c *ProcessCleaner) terminateLeftovers(spec config.ProcessSpec, pids map[in
 		if requested {
 			// 与运行期停止一致：命令返回后在 shutdown.timeout 的剩余时长内等待遗留进程自行退出，
 			// 仍存活的才进入下面的终止流程，避免刚发出关闭请求就被强杀。
-			for anyPidAlive(pids) && time.Now().Before(gracefulDeadline) {
+			for anyOrphanAlive(orphans) && time.Now().Before(gracefulDeadline) {
 				time.Sleep(100 * time.Millisecond)
 			}
 			// 优雅时长已在命令阶段用完，终止信号之后只保留固定的短宽限。
 			signalGrace = postCommandSignalGrace
 		}
 	}
-	for pid, source := range pids {
-		slog.Info("发现遗留进程", "name", spec.Name, "pid", pid, "source", source)
-		c.shutdownProcess(pid, signalGrace, source == sourceRegistry)
-		if source == sourceRegistry && !model.IsPidAlive(pid) {
-			c.registry.Remove(spec.Name)
+	for pid, orphan := range orphans {
+		slog.Info("发现遗留进程", "name", spec.Name, "pid", pid, "source", orphan.source)
+		c.shutdownProcess(orphan.treeMember, signalGrace, orphan.source == sourceRegistry)
+	}
+	registered, remaining := false, false
+	for _, orphan := range orphans {
+		if orphan.source == sourceRegistry {
+			registered = true
+			remaining = remaining || orphan.alive()
 		}
+	}
+	if registered && !remaining {
+		c.registry.Remove(spec.Name)
 	}
 }
 
 // cleanupUnmanagedRecord 处理注册表中不属于任何启用配置的记录。
 // spec 为 nil 表示进程已从配置中删除，否则表示进程已被禁用。
 func (c *ProcessCleaner) cleanupUnmanagedRecord(rec PidRecord, spec *config.ProcessSpec) {
-	confirmed := c.confirmedRecordPids(rec, spec)
+	confirmed := c.confirmedRecordMembers(rec, spec)
 	if len(confirmed) == 0 {
 		c.registry.Remove(rec.Name)
 		return
 	}
+	pids := make([]int, 0, len(confirmed))
+	orphans := make(map[int]orphanProcess, len(confirmed))
+	for _, member := range confirmed {
+		pids = append(pids, member.pid)
+		orphans[member.pid] = orphanProcess{member, sourceRegistry}
+	}
 	if spec != nil {
-		slog.Warn("进程已被禁用，但上次由本控制器启动的实例仍在运行，将其终止", "name", rec.Name, "pids", confirmed)
-		pids := make(map[int]string, len(confirmed))
-		for _, pid := range confirmed {
-			pids[pid] = sourceRegistry
-		}
-		c.terminateLeftovers(*spec, pids)
+		slog.Warn("进程已被禁用，但上次由本控制器启动的实例仍在运行，将其终止", "name", rec.Name, "pids", pids)
+		c.terminateOrphans(*spec, orphans)
 		return
 	}
-	slog.Warn("进程已从配置中删除，但上次由本控制器启动的实例仍在运行，将其终止", "name", rec.Name, "pids", confirmed)
-	remaining := false
-	for _, pid := range confirmed {
-		c.shutdownProcess(pid, 0, true)
-		if model.IsPidAlive(pid) {
-			remaining = true
-		}
+	slog.Warn("进程已从配置中删除，但上次由本控制器启动的实例仍在运行，将其终止", "name", rec.Name, "pids", pids)
+	for _, member := range confirmed {
+		c.shutdownProcess(member, 0, true)
 	}
-	if !remaining {
+	if !anyOrphanAlive(orphans) {
 		c.registry.Remove(rec.Name)
 	}
 }
 
-// confirmedRecordPids 返回注册记录中身份已确认、仍在运行的进程：
+// confirmedRecordMembers 返回注册记录中身份已确认、仍在运行的进程：
 // 实例的主进程，以及主进程退出后登记的残留子进程（见 PidRecord.Leftovers）。
-func (c *ProcessCleaner) confirmedRecordPids(rec PidRecord, spec *config.ProcessSpec) []int {
-	var pids []int
+func (c *ProcessCleaner) confirmedRecordMembers(rec PidRecord, spec *config.ProcessSpec) []treeMember {
+	var members []treeMember
 	if rec.Pid > 0 && c.confirmRegisteredProcess(rec, spec) {
-		pids = append(pids, rec.Pid)
+		leader := treeMember{pid: rec.Pid, createTime: rec.CreateTime}
+		if leader.createTime == 0 {
+			leader = newTreeMember(rec.Pid) // 旧格式记录没有创建时间，取刚确认过的这个进程的
+		}
+		members = append(members, leader)
 	}
 	for _, leftover := range rec.Leftovers {
 		member := treeMember{pid: leftover.Pid, createTime: leftover.CreateTime}
@@ -180,15 +199,15 @@ func (c *ProcessCleaner) confirmedRecordPids(rec PidRecord, spec *config.Process
 		}
 		if member.alive() {
 			slog.Warn("上次运行时主进程已退出，但它启动的子进程仍在运行，将其终止", "name", rec.Name, "pid", member.pid)
-			pids = append(pids, member.pid)
+			members = append(members, member)
 		}
 	}
-	return pids
+	return members
 }
 
-func anyPidAlive(pids map[int]string) bool {
-	for pid := range pids {
-		if model.IsPidAlive(pid) {
+func anyOrphanAlive(orphans map[int]orphanProcess) bool {
+	for _, orphan := range orphans {
+		if orphan.alive() {
 			return true
 		}
 	}
@@ -343,8 +362,9 @@ func (c *ProcessCleaner) findProcessesByPort(port int) []int {
 
 // shutdownProcess 关闭进程（先优雅关闭，失败则强制关闭）。
 // treeKill 为 true 时按整棵进程树终止（用于注册表来源、可能是包装器进程的 PID）。
-func (c *ProcessCleaner) shutdownProcess(pid int, gracefulTimeout time.Duration, treeKill bool) {
-	if !model.IsPidAlive(pid) && !treeKill {
+func (c *ProcessCleaner) shutdownProcess(target treeMember, gracefulTimeout time.Duration, treeKill bool) {
+	pid := target.pid
+	if !target.alive() && !treeKill {
 		slog.Debug(fmt.Sprintf("进程不存在，PID: %d", pid))
 		return
 	}
@@ -358,12 +378,12 @@ func (c *ProcessCleaner) shutdownProcess(pid int, gracefulTimeout time.Duration,
 
 	if treeKill {
 		// 与运行期停止一致：发出终止信号后按 shutdown.timeout 等待进程树退出，到期才强制终止。
-		terminateProcessTree(context.Background(), pid, gracefulTimeout)
+		terminateProcessTree(context.Background(), target, gracefulTimeout)
 		deadline := time.Now().Add(3 * time.Second)
-		for model.IsPidAlive(pid) && time.Now().Before(deadline) {
+		for target.alive() && time.Now().Before(deadline) {
 			time.Sleep(100 * time.Millisecond)
 		}
-		if model.IsPidAlive(pid) {
+		if target.alive() {
 			slog.Warn(fmt.Sprintf("终止进程树超时，PID: %d", pid))
 		} else {
 			slog.Info(fmt.Sprintf("进程树已终止，PID: %d", pid))
@@ -376,10 +396,10 @@ func (c *ProcessCleaner) shutdownProcess(pid int, gracefulTimeout time.Duration,
 	if killProcessGracefully(pid) {
 		slog.Info(fmt.Sprintf("尝试优雅关闭进程，PID: %d, 超时时间: %s", pid, gracefulTimeout))
 		deadline := time.Now().Add(gracefulTimeout)
-		for model.IsPidAlive(pid) && time.Now().Before(deadline) {
+		for target.alive() && time.Now().Before(deadline) {
 			time.Sleep(100 * time.Millisecond)
 		}
-		if !model.IsPidAlive(pid) {
+		if !target.alive() {
 			slog.Info(fmt.Sprintf("进程已优雅关闭，PID: %d", pid))
 			return
 		}
@@ -389,10 +409,10 @@ func (c *ProcessCleaner) shutdownProcess(pid int, gracefulTimeout time.Duration,
 	forceKillProcess(pid)
 
 	deadline := time.Now().Add(3 * time.Second)
-	for model.IsPidAlive(pid) && time.Now().Before(deadline) {
+	for target.alive() && time.Now().Before(deadline) {
 		time.Sleep(100 * time.Millisecond)
 	}
-	if model.IsPidAlive(pid) {
+	if target.alive() {
 		slog.Warn(fmt.Sprintf("强制关闭进程超时，PID: %d", pid))
 	}
 }

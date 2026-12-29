@@ -67,12 +67,14 @@ func (c *Controller) Reload(ctx context.Context, specs []config.ProcessSpec) ([]
 		next[spec.Name] = spec
 	}
 
-	c.opMu.Lock()
-	defer c.opMu.Unlock()
+	if err := c.acquireOp(ctx); err != nil {
+		return nil, err
+	}
+	defer c.releaseOp()
 	if c.ensureAcceptingStarts() != nil {
 		return nil, fmt.Errorf("控制器正在关闭，拒绝重载配置")
 	}
-	// opMu 不响应取消：排在其他操作之后等到这里时，调用方的预算可能已经用完。
+	// 轮到本次重载时，调用方的预算可能刚好用完。
 	// 此时还没有动任何进程，直接放弃比带着过期的预算停一半要好。
 	if err := ctx.Err(); err != nil {
 		return nil, fmt.Errorf("等待其他操作完成时已超时: %w", err)
@@ -134,7 +136,7 @@ func (c *Controller) Reload(ctx context.Context, specs []config.ProcessSpec) ([]
 		supervisor.adoptLeftovers(inherited[name])
 		created[name] = supervisor
 	}
-	// Snapshots/Snapshot 不经过 opMu，只在这里与集合的替换互斥。
+	// Snapshots/Snapshot 不经过操作门，只在这里与集合的替换互斥。
 	c.mu.Lock()
 	for name, action := range actions {
 		switch action {
@@ -212,7 +214,7 @@ func (c *Controller) Reload(ctx context.Context, specs []config.ProcessSpec) ([]
 
 // retireLocked 让 retiring 中的进程退役（停止实例并关闭 supervisor），按当前依赖图的逆序分层并行。
 // sweepLeftovers 标出哪些进程要连同上一实例残留的进程一起终止；其余进程的残留进程在返回值中交出。
-// 另返回无法确认实例已退出的进程及原因。调用方须持有 opMu。
+// 另返回无法确认实例已退出的进程及原因。调用方须占用操作门。
 func (c *Controller) retireLocked(ctx context.Context, retiring, sweepLeftovers map[string]bool) (map[string]*leftoverTree, map[string]error) {
 	inherited := map[string]*leftoverTree{}
 	errs := map[string]error{}

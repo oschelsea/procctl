@@ -19,9 +19,9 @@ const (
 	leftoverTreeGrace = 2 * time.Second
 )
 
-// killProcessTreeByPid 以默认宽限终止以 pid 为根的进程树（先优雅终止，超时后强制终止）。
-func killProcessTreeByPid(pid int) {
-	terminateProcessTree(context.Background(), pid, defaultTreeKillGrace)
+// killProcessTree 以默认宽限终止以 root 为根的进程树（先优雅终止，超时后强制终止）。
+func killProcessTree(root treeMember) {
+	terminateProcessTree(context.Background(), root, defaultTreeKillGrace)
 }
 
 // waitTreeGone 轮询等待进程树退出，返回进程树是否已全部退出。
