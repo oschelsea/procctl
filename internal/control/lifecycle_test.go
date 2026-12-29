@@ -21,15 +21,15 @@ import (
 )
 
 // TestMain 让测试二进制能充当真正的后台控制器：RunStartOperation 以
-// "<当前可执行文件> <配置文件> --daemon" 拉起自己，与 main 对该命令行的处理保持一致。
+// "<当前可执行文件> --config <配置文件> --daemon" 拉起自己，与 main 对该命令行的处理保持一致。
 func TestMain(m *testing.M) {
-	if len(os.Args) == 3 && os.Args[2] == "--daemon" {
+	if len(os.Args) == 4 && os.Args[1] == "--config" && os.Args[3] == "--daemon" {
 		app.SetupLogging()
 		dir := app.DataDir()
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			os.Exit(1)
 		}
-		os.Exit(app.RunController(os.Args[1], true, dir))
+		os.Exit(app.RunController(os.Args[2], true, dir))
 	}
 	os.Exit(m.Run())
 }
@@ -296,7 +296,7 @@ func TestStopRefusals(t *testing.T) {
 	if locked, err := lock.TryLock(); err != nil || !locked {
 		t.Fatalf("lock: %v %v", locked, err)
 	}
-	expect("lock held", ExitError, "无法获取实例锁")
+	expect("lock held", ExitError, "没有响应本机 RPC", "--force")
 	_ = lock.Unlock()
 	expect("nothing running", ExitOK, "控制器未运行")
 }

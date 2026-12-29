@@ -13,8 +13,12 @@ import (
 	"procctl/process"
 )
 
-// reloadTimeout 交互模式下 reload 命令的处理预算，与后台模式的 RPC 预算一致。
-const reloadTimeout = 5 * time.Minute
+// 交互模式下各命令的处理预算，与后台模式的 RPC 预算一致（见 internal/app 的 RPC*Timeout）。
+const (
+	processOpTimeout = 2 * time.Minute
+	stopAllTimeout   = 5 * time.Minute // 按依赖层逐层停止，耗时可累加到多个 shutdown.timeout
+	reloadTimeout    = 5 * time.Minute
+)
 
 type Shell struct {
 	controller *process.Controller
@@ -49,7 +53,11 @@ func (s *Shell) Run() {
 
 func (s *Shell) processCommand(line string) {
 	command, name := splitShellCommand(line)
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	timeout := processOpTimeout
+	if command == "stop-all" {
+		timeout = stopAllTimeout
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	switch command {
 	case "help":

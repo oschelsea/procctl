@@ -82,9 +82,12 @@ func (c *Controller) Reload(ctx context.Context, specs []config.ProcessSpec) ([]
 
 	actions := make(map[string]ReloadAction, len(next)+len(c.specs))
 	wasUp := make(map[string]bool, len(c.specs))
+	hadInstance := make(map[string]bool, len(c.specs))
 	retiring := map[string]bool{}
 	for name, old := range c.specs {
-		wasUp[name] = c.supervisors[name].Snapshot().DesiredState == DesiredUp
+		snapshot := c.supervisors[name].Snapshot()
+		wasUp[name] = snapshot.DesiredState == DesiredUp
+		hadInstance[name] = snapshot.PID > 0
 		updated, kept := next[name]
 		switch {
 		case !kept:
@@ -199,7 +202,7 @@ func (c *Controller) Reload(ctx context.Context, specs []config.ProcessSpec) ([]
 			result.Err = startErrs[name]
 		case startOK[name]:
 			// 作为依赖被选中、但本来就在运行的未变更进程不算"被启动"。
-			result.Started = action != ReloadUnchanged || !wasUp[name]
+			result.Started = action != ReloadUnchanged || !hadInstance[name]
 		}
 		if result.Err != nil {
 			failed++

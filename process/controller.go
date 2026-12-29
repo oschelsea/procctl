@@ -421,12 +421,19 @@ func (c *Controller) startSupervisor(ctx context.Context, name string, waitReady
 	if err != nil && (ctx.Err() != nil || supervisor.Snapshot().Phase != PhaseBackoff) {
 		return err
 	}
+	// 没有健康检查的进程启动成功即就绪。不再查询状态：一次性任务此时可能已经正常结束，
+	// 查到 STOPPED 会被误判为启动失败，连带依赖它的进程都不启动。
+	if err == nil && c.specs[name].Health.Type == config.HealthDisabled {
+		return nil
+	}
 	return c.waitReady(ctx, name)
 }
 
 func (c *Controller) waitReady(ctx context.Context, name string) error {
 	ticker := time.NewTicker(50 * time.Millisecond)
 	defer ticker.Stop()
+	began := time.Now()
+	oneShot := c.specs[name].Health.Type == config.HealthDisabled
 	var backoffSince time.Time
 	for {
 		snapshot, ok := c.Snapshot(name)
@@ -434,6 +441,11 @@ func (c *Controller) waitReady(ctx context.Context, name string) error {
 			return fmt.Errorf("进程不存在")
 		}
 		if snapshot.Ready() {
+			return nil
+		}
+		// 退避重试后启动成功的一次性任务，可能在两次查询之间就已正常结束：它启动过，同样算就绪。
+		if exit := snapshot.LastExit; oneShot && snapshot.Phase == PhaseStopped &&
+			exit != nil && exit.Code == 0 && !exit.Expected && exit.At.After(began) {
 			return nil
 		}
 		if snapshot.Phase == PhaseFailed || snapshot.Phase == PhaseStopFailed || snapshot.DesiredState == DesiredDown {

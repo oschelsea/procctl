@@ -179,6 +179,11 @@ func runShutdownCommand(ctx context.Context, spec config.ProcessSpec) bool {
 	if err == nil {
 		return true
 	}
+	if errors.Is(ctx.Err(), context.Canceled) {
+		// 实例已经退出（或控制器正在关闭），没有必要再等：继续运行的关闭命令可能误伤随后启动的新实例。
+		slog.Info("实例已退出，不再等待 shutdown.command 结束", "name", spec.Name, "command", spec.Shutdown.Command)
+		return true
+	}
 	if ctx.Err() != nil {
 		slog.Warn("shutdown.command 未在限定时间内结束", "name", spec.Name, "command", spec.Shutdown.Command, "err", ctx.Err())
 		return true
@@ -283,8 +288,12 @@ func mergeEnvironment(overrides map[string]string) []string {
 	values := make(map[string]string, len(base)+len(overrides))
 	display := make(map[string]string, len(values))
 	for _, item := range base {
+		// Windows 用 "=C:=C:\dir" 这样的变量记录各盘的当前目录，变量名本身以等号开头。
 		pos := strings.IndexByte(item, '=')
-		if pos < 0 {
+		if windows && pos == 0 {
+			pos = strings.IndexByte(item[1:], '=') + 1
+		}
+		if pos < 0 || (windows && pos == 0) {
 			continue
 		}
 		key := item[:pos]

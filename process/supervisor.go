@@ -68,6 +68,9 @@ type healthResultEvent struct {
 	err        error
 }
 
+// leftoversReapedEvent 停止时主进程先退出、随后对它留下的进程的收尾已经结束。
+type leftoversReapedEvent struct{ tree *leftoverTree }
+
 type restartTimerEvent struct{ token uint64 }
 type stableTimerEvent struct{ generation uint64 }
 
@@ -95,8 +98,10 @@ type ProcessSupervisor struct {
 	handle     *ProcessHandle
 	// instanceCreateTime 当前实例主进程的操作系统创建时间，用于在它退出后确认哪些进程是它留下的。
 	instanceCreateTime int64
-	// leftover 上一实例的主进程自行退出后仍在运行的进程：下次启动前、或显式停止该进程时终止。
-	leftover     *leftoverTree
+	// leftover 上一实例的主进程退出后仍在运行的进程：下次启动前、或显式停止该进程时终止。
+	leftover *leftoverTree
+	// reaping 停止流程正在等 leftover 退出（见 reapLeftovers）；期间没有实例，阶段保持 STOPPING。
+	reaping      bool
 	startedAt    time.Time
 	updatedAt    time.Time
 	restartCount int
@@ -115,7 +120,9 @@ type ProcessSupervisor struct {
 	healthCancel    context.CancelFunc
 	terminateCancel context.CancelFunc
 	terminateRun    bool
-	terminateGrace  time.Duration
+	// terminateDone 在最近一次终止流程的 Terminate 返回后关闭。
+	terminateDone  chan struct{}
+	terminateGrace time.Duration
 	// closeBudget Close 回收事件循环与工作协程的时限；构造后不再修改，独立字段便于测试调整。
 	closeBudget   time.Duration
 	manualRestart bool
@@ -381,6 +388,8 @@ func (s *ProcessSupervisor) loop() {
 			s.handleHealthResult(event)
 		case restartTimerEvent:
 			s.handleRestartTimer(event)
+		case leftoversReapedEvent:
+			s.handleLeftoversReaped(event)
 		case stableTimerEvent:
 			if event.generation == s.generation && s.handle != nil && s.desired == DesiredUp && s.phase == PhaseRunning {
 				s.restartCount = 0
@@ -393,11 +402,12 @@ func (s *ProcessSupervisor) loop() {
 		case releaseLeftoversRequest:
 			var released *leftoverTree
 			if s.handle == nil {
-				if event.sweep {
+				if !event.sweep {
+					released, s.leftover = s.leftover, nil
+					s.reaping = false
+				} else if !s.reaping { // 正在收尾的不重复处理，随后的 Close 会等它结束
 					// 失败时已记录 ERROR，登记保留在注册表中，由下次控制器启动时的清理处理。
 					_ = s.stopLeftovers("进程已从配置中删除，终止上一实例残留的进程")
-				} else {
-					released, s.leftover = s.leftover, nil
 				}
 			}
 			event.reply <- released
@@ -496,6 +506,7 @@ func (s *ProcessSupervisor) handleStart(reply chan error) {
 
 	switch s.phase {
 	case PhaseRunning, PhaseStarting:
+		s.publish() // 重试计数已归零
 		reply <- nil
 	case PhaseStopping:
 		s.startWaiters = append(s.startWaiters, reply)
@@ -516,31 +527,41 @@ func (s *ProcessSupervisor) handleStop(request stopRequest) {
 	s.failWaiters(&s.restartWaiters, ErrOperationSuperseded)
 	s.failWaiters(&s.startWaiters, ErrOperationSuperseded)
 
-	if s.handle == nil {
-		s.nextRestart = time.Time{}
-		s.lastError = ""
-		var leftoverErr error
-		if !request.keepLeftovers {
-			// 没有实例在运行，但上一实例的主进程自行退出时可能留下了进程（典型的是启动脚本拉起的真实服务）。
-			// 停止就是要让这个进程的一切都停下来，否则端口和文件仍被占着。
-			if len(s.leftover.alivePids()) > 0 {
-				s.phase = PhaseStopping
-				s.updatedAt = time.Now()
-				s.publish()
-			}
-			leftoverErr = s.stopLeftovers("停止进程：终止上一实例残留的进程")
-		}
-		s.phase = PhaseStopped
-		if leftoverErr != nil {
-			s.lastError = leftoverErr.Error()
-		}
-		s.updatedAt = time.Now()
-		s.publish()
-		reply <- leftoverErr
+	s.stopWaiters = append(s.stopWaiters, reply)
+	if s.handle != nil {
+		s.beginTerminate()
 		return
 	}
-	s.stopWaiters = append(s.stopWaiters, reply)
-	s.beginTerminate()
+	if s.reaping {
+		return // 前一次停止正在收尾，结束时一并应答
+	}
+	s.lastError = ""
+	var leftoverErr error
+	if !request.keepLeftovers {
+		// 没有实例在运行，但上一实例的主进程自行退出时可能留下了进程（典型的是启动脚本拉起的真实服务）。
+		// 停止就是要让这个进程的一切都停下来，否则端口和文件仍被占着。
+		if len(s.leftover.alivePids()) > 0 {
+			s.phase = PhaseStopping
+			s.updatedAt = time.Now()
+			s.publish()
+		}
+		leftoverErr = s.stopLeftovers("停止进程：终止上一实例残留的进程")
+	}
+	s.finishStop(leftoverErr)
+}
+
+// finishStop 进入 STOPPED 并应答停止请求。err 非空表示实例已退出，但它留下的进程未能全部终止。
+func (s *ProcessSupervisor) finishStop(err error) {
+	s.phase = PhaseStopped
+	s.nextRestart = time.Time{}
+	s.lastError = ""
+	if err != nil {
+		s.lastError = err.Error()
+	}
+	s.updatedAt = time.Now()
+	s.publish()
+	// 先发布状态再应答：调用方收到结果后紧接着就会查询状态，不能还看到 STOPPING 与旧 PID。
+	s.completeWaiters(&s.stopWaiters, err)
 }
 
 func (s *ProcessSupervisor) handleRestart(reply chan error) {
@@ -554,6 +575,10 @@ func (s *ProcessSupervisor) handleRestart(reply chan error) {
 	s.cancelHealth()
 	s.failWaiters(&s.startWaiters, ErrOperationSuperseded)
 	if s.handle == nil {
+		if s.reaping {
+			s.startWaiters = append(s.startWaiters, reply) // 收尾结束后再启动
+			return
+		}
 		reply <- s.beginStart()
 		return
 	}
@@ -600,7 +625,10 @@ func (s *ProcessSupervisor) beginStart() error {
 		return err
 	}
 	s.handle = handle
-	s.instanceCreateTime = processCreateTime(handle.PID)
+	// 优先用启动时读到的创建时间：主进程可能很快就退出，现在再读就读不到了。
+	if s.instanceCreateTime = handle.createTime; s.instanceCreateTime == 0 {
+		s.instanceCreateTime = processCreateTime(handle.PID)
+	}
 	s.startedAt = time.Now()
 	slog.Info("进程命令已启动", "name", s.spec.Name, "displayName", s.spec.DisplayName, "pid", handle.PID, "generation", s.generation)
 	if s.registry != nil {
@@ -651,11 +679,14 @@ func (s *ProcessSupervisor) beginTerminate() {
 	s.terminateTimer = time.AfterFunc(timeout, func() {
 		s.emit(terminateTimeoutEvent{generation: handle.Generation, token: token})
 	})
+	done := make(chan struct{})
+	s.terminateDone = done
 	s.workers.Add(1)
 	go func() {
 		defer s.workers.Done()
 		defer cancel()
 		err := s.runner.Terminate(ctx, s.spec, handle)
+		close(done)
 		s.emit(terminateResultEvent{generation: handle.Generation, token: token, err: err})
 	}()
 }
@@ -707,16 +738,8 @@ func (s *ProcessSupervisor) handleExit(event processExitEvent) {
 	s.cancelHealth()
 	s.cancelStableTimer()
 	s.cancelTerminate()
-	// 单纯的停止由终止流程负责收拾整棵进程树；其余情况（意外退出、重启）都可能紧接着拉起新实例，
-	// 需要记下主进程身后还活着的进程。
-	if expected && s.desired == DesiredDown {
-		s.leftover = nil
-		if s.registry != nil {
-			s.registry.Remove(s.spec.Name)
-		}
-	} else {
-		s.recordLeftovers(exitedPID, expected)
-	}
+	// 记下主进程身后还活着的进程：停止要等它们也退出才算完成，其余情况（意外退出、重启）都可能紧接着拉起新实例。
+	s.recordLeftovers(exitedPID, expected)
 	s.handle = nil
 	s.instanceCreateTime = 0
 	s.terminateRun = false
@@ -739,15 +762,17 @@ func (s *ProcessSupervisor) handleExit(event processExitEvent) {
 	}
 
 	if s.desired == DesiredDown {
-		s.phase = PhaseStopped
-		s.lastError = ""
-		s.nextRestart = time.Time{}
-		s.updatedAt = time.Now()
-		s.publish()
-		// 先发布状态再应答：调用方收到结果后紧接着就会查询状态，不能还看到 STOPPING 与旧 PID。
-		s.completeWaiters(&s.stopWaiters, nil)
 		s.failWaiters(&s.restartWaiters, ErrOperationSuperseded)
 		s.failWaiters(&s.startWaiters, ErrOperationSuperseded)
+		if s.leftover == nil {
+			s.finishStop(nil)
+			return
+		}
+		s.phase = PhaseStopping
+		s.lastError = ""
+		s.updatedAt = time.Now()
+		s.publish()
+		s.reapLeftovers()
 		return
 	}
 	// 停止之后又收到了启动或重启：实例确已退出，停止的调用方不必再等新实例启动。
@@ -809,12 +834,57 @@ func (s *ProcessSupervisor) recordLeftovers(leaderPID int, expected bool) {
 		pids = append(pids, member.pid)
 	}
 	if expected {
-		// 重启途中：终止流程仍在收拾这棵进程树，这里只是确保新实例启动前它们确实已经退出。
+		// 停止或重启途中：停止完成前（见 reapLeftovers）、新实例启动前（见 sweepLeftovers）会确认它们已经退出。
 		slog.Info("主进程已退出，其子进程尚未全部退出", "name", s.spec.Name, "pid", leaderPID, "leftoverPids", pids)
 		return
 	}
 	slog.Warn("主进程已退出，但它启动的子进程仍在运行；再次启动或停止该进程时会终止它们",
 		"name", s.spec.Name, "displayName", s.spec.DisplayName, "pid", leaderPID, "leftoverPids", pids)
+}
+
+// reapLeftovers 收拾停止时主进程先退出、它启动的进程还在运行的情况：等它们自行收尾，超过 leftoverTreeGrace
+// 仍存活的强制终止，结束后才算停止完成。配置了 shutdown.command 时很常见：命令只让主进程退出。
+// 在工作协程中进行，不占用事件循环；期间登记保留，控制器此时异常退出也能由下次启动时的清理接手。
+func (s *ProcessSupervisor) reapLeftovers() {
+	tree, terminated := s.leftover, s.terminateDone
+	s.reaping = true
+	s.workers.Add(1)
+	go func() {
+		defer s.workers.Done()
+		// 终止流程可能正在收拾同一棵进程树，等它结束再看还剩什么，避免重复发送终止信号。
+		<-terminated
+		tree.reap(s.rootCtx)
+		s.emit(leftoversReapedEvent{tree: tree})
+	}()
+}
+
+func (s *ProcessSupervisor) handleLeftoversReaped(event leftoversReapedEvent) {
+	if !s.reaping || s.leftover != event.tree {
+		return
+	}
+	s.reaping = false
+	var err error
+	if remaining := event.tree.alivePids(); len(remaining) > 0 {
+		err = s.leftoversSurvived(remaining)
+	} else {
+		s.leftover = nil
+		if s.registry != nil {
+			s.registry.Remove(s.spec.Name)
+		}
+	}
+	if s.desired == DesiredDown {
+		s.finishStop(err)
+		return
+	}
+	// 收尾期间又收到了启动或重启。
+	s.completeWaiters(&s.stopWaiters, err)
+	startErr := s.beginStart()
+	s.completeWaiters(&s.startWaiters, startErr)
+}
+
+func (s *ProcessSupervisor) leftoversSurvived(remaining []int) error {
+	slog.Error("上一实例残留的进程未能终止", "name", s.spec.Name, "displayName", s.spec.DisplayName, "leftoverPids", remaining)
+	return fmt.Errorf("上一实例残留的进程未能终止: pid=%v", remaining)
 }
 
 // sweepLeftovers 在启动新实例之前终止上一实例残留的进程。仅事件循环调用。
@@ -844,8 +914,7 @@ func (s *ProcessSupervisor) stopLeftovers(occasion string) error {
 		return nil
 	}
 	if remaining := s.terminateLeftovers(leftover, occasion, true); len(remaining) > 0 {
-		slog.Error("上一实例残留的进程未能终止", "name", s.spec.Name, "displayName", s.spec.DisplayName, "leftoverPids", remaining)
-		return fmt.Errorf("上一实例残留的进程未能终止: pid=%v", remaining)
+		return s.leftoversSurvived(remaining)
 	}
 	s.leftover = nil
 	if s.registry != nil {
@@ -868,11 +937,6 @@ func (s *ProcessSupervisor) terminateLeftovers(leftover *leftoverTree, occasion 
 		grace = s.requestLeftoverShutdown(leftover)
 	}
 	leftover.terminate(s.rootCtx, grace)
-	// 强制终止是异步生效的，稍等片刻再确认结果。
-	deadline := time.Now().Add(2 * time.Second)
-	for len(leftover.alivePids()) > 0 && time.Now().Before(deadline) {
-		time.Sleep(20 * time.Millisecond)
-	}
 	return leftover.alivePids()
 }
 

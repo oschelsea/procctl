@@ -94,11 +94,27 @@ func TestHelperProcess(t *testing.T) {
 		time.Sleep(300 * time.Second)
 		os.Exit(0)
 
+	case "outlive_parent":
+		// 忽略 SIGTERM，父进程退出后再花 GO_HELPER_DELAY 收尾，写下标记文件后自行退出。
+		signal.Ignore(syscall.SIGTERM)
+		parent := newTreeMember(os.Getppid())
+		delay, _ := time.ParseDuration(os.Getenv("GO_HELPER_DELAY"))
+		for parent.alive() {
+			time.Sleep(10 * time.Millisecond)
+		}
+		time.Sleep(delay)
+		_ = os.WriteFile(os.Getenv("GO_HELPER_MARKER_FILE"), []byte("done"), 0644)
+		os.Exit(0)
+
 	case "spawn_child":
+		childAction := os.Getenv("GO_HELPER_CHILD_ACTION")
+		if childAction == "" {
+			childAction = "sleep"
+		}
 		cmd := exec.Command(os.Args[0], "-test.run=TestHelperProcess")
 		cmd.Env = mergeEnvironment(map[string]string{
 			"GO_HELPER_PROCESS":  "1",
-			"GO_HELPER_ACTION":   "sleep",
+			"GO_HELPER_ACTION":   childAction,
 			"GO_HELPER_DURATION": "300s",
 		})
 		if err := cmd.Start(); err != nil {

@@ -52,6 +52,19 @@ func TestSystemdUnitQuotesPathsAndEscapesSpecifiers(t *testing.T) {
 	}
 }
 
+// systemd 会展开 ExecStart 参数中的 $VAR，配置路径里的 "$" 要写成 "$$"；
+// 可执行文件路径不做变量展开，写成 "$$" 反而找不到文件。
+func TestSystemdUnitEscapesVariablesInArguments(t *testing.T) {
+	unit := buildSystemdUnit("/opt/a$HOME", "/opt/a$HOME/procctl", "/opt/a$HOME/processes.yml")
+	want := `"/opt/a$HOME/procctl" "/opt/a$$HOME/processes.yml" --daemon`
+	if got := unitValue(t, unit, "ExecStart"); got != want {
+		t.Fatalf("ExecStart = %q, want %q", got, want)
+	}
+	if got := unitValue(t, unit, "WorkingDirectory"); got != "/opt/a$HOME" {
+		t.Fatalf("WorkingDirectory = %q", got)
+	}
+}
+
 // 判断某个同名 unit 是否属于当前产品目录时，要能从生成的 unit 中还原出原始目录。
 func TestSystemdUnitWorkingDirectoryRoundTrip(t *testing.T) {
 	for _, dir := range []string{"/opt/product", "/opt/my product", "/opt/100%_ready"} {

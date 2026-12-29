@@ -53,6 +53,18 @@ func (d *yamlDuration) UnmarshalYAML(node *yaml.Node) error {
 	return nil
 }
 
+// yamlInt 整数。yaml 库把 2.5 解码到 int 时会直接截断成 2，配置就在不提示的情况下变了含义
+// （如 maxAttempts: 0.5 变成 0，即不重启），因此带小数部分的值一律拒绝。
+type yamlInt int
+
+func (i *yamlInt) UnmarshalYAML(node *yaml.Node) error {
+	var number float64
+	if err := node.Decode(&number); err != nil || number != math.Trunc(number) {
+		return fmt.Errorf("第 %d 行：应为整数，实际为 %q", node.Line, node.Value)
+	}
+	return node.Decode((*int)(i))
+}
+
 // yamlByteSize 字节数：可写整数（字节），也可带单位 B、KB、MB、GB（按 1024 进位，不区分大小写，
 // KiB/MiB/GiB 与 K/M/G 等价），数值部分允许小数，例如 512KB、50MB、1.5GB。
 type yamlByteSize struct{ Bytes int64 }
@@ -94,7 +106,7 @@ func (b *yamlByteSize) UnmarshalYAML(node *yaml.Node) error {
 
 // fileConfig 是 YAML 输入 DTO。
 type fileConfig struct {
-	Version   int            `yaml:"version"`
+	Version   yamlInt        `yaml:"version"`
 	Processes []*processFile `yaml:"processes"`
 }
 
@@ -102,7 +114,7 @@ type processFile struct {
 	Name         string       `yaml:"name"`
 	DisplayName  string       `yaml:"displayName"`
 	Enabled      *bool        `yaml:"enabled"`
-	Priority     int          `yaml:"priority"`
+	Priority     yamlInt      `yaml:"priority"`
 	AutoStart    *bool        `yaml:"autoStart"`
 	Dependencies []string     `yaml:"dependencies"`
 	Exec         execFile     `yaml:"exec"`
@@ -123,7 +135,7 @@ type execFile struct {
 
 type restartFile struct {
 	Policy       RestartPolicy `yaml:"policy"`
-	MaxAttempts  *int          `yaml:"maxAttempts"`
+	MaxAttempts  *yamlInt      `yaml:"maxAttempts"`
 	InitialDelay *yamlDuration `yaml:"initialDelay"`
 	MaxDelay     *yamlDuration `yaml:"maxDelay"`
 	Multiplier   *float64      `yaml:"multiplier"`
@@ -139,7 +151,7 @@ type healthFile struct {
 	StartPeriod      *yamlDuration `yaml:"startPeriod"`
 	Interval         *yamlDuration `yaml:"interval"`
 	Timeout          *yamlDuration `yaml:"timeout"`
-	FailureThreshold *int          `yaml:"failureThreshold"`
+	FailureThreshold *yamlInt      `yaml:"failureThreshold"`
 }
 
 type shutdownFile struct {
@@ -154,7 +166,7 @@ type outputFile struct {
 	StderrFile            string        `yaml:"stderrFile"`
 	RedirectErrorToStdout bool          `yaml:"redirectErrorToStdout"`
 	MaxSize               *yamlByteSize `yaml:"maxSize"`
-	MaxBackups            *int          `yaml:"maxBackups"`
+	MaxBackups            *yamlInt      `yaml:"maxBackups"`
 }
 
 type cleanupFile struct {
@@ -329,7 +341,7 @@ func (l *ConfigLoader) buildSpec(item processFile, baseDir string) (ProcessSpec,
 		restart.Policy = RestartOnFailure
 	}
 	if item.Restart.MaxAttempts != nil {
-		restart.MaxAttempts = *item.Restart.MaxAttempts
+		restart.MaxAttempts = int(*item.Restart.MaxAttempts)
 	}
 	if item.Restart.InitialDelay != nil {
 		restart.InitialDelay = item.Restart.InitialDelay.Duration
@@ -374,7 +386,7 @@ func (l *ConfigLoader) buildSpec(item processFile, baseDir string) (ProcessSpec,
 			health.Timeout = item.Health.Timeout.Duration
 		}
 		if item.Health.FailureThreshold != nil {
-			health.FailureThreshold = *item.Health.FailureThreshold
+			health.FailureThreshold = int(*item.Health.FailureThreshold)
 		}
 	}
 
@@ -384,7 +396,7 @@ func (l *ConfigLoader) buildSpec(item processFile, baseDir string) (ProcessSpec,
 	}
 	outputMaxBackups := defaultOutputMaxBackups
 	if item.Output.MaxBackups != nil {
-		outputMaxBackups = *item.Output.MaxBackups
+		outputMaxBackups = int(*item.Output.MaxBackups)
 	}
 
 	shutdownTimeout := defaultShutdownTimeout
@@ -411,7 +423,7 @@ func (l *ConfigLoader) buildSpec(item processFile, baseDir string) (ProcessSpec,
 		Name:         item.Name,
 		DisplayName:  item.DisplayName,
 		Enabled:      enabled,
-		Priority:     item.Priority,
+		Priority:     int(item.Priority),
 		AutoStart:    autoStart,
 		Dependencies: append([]string(nil), item.Dependencies...),
 		Exec: ExecSpec{

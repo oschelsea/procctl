@@ -112,8 +112,7 @@ func requireInOrder(t *testing.T, text string, fragments ...string) {
 // 交互模式下对单个进程的启停、重启、查询和全部停止。
 func TestShellControlsProcesses(t *testing.T) {
 	controller := newShellTestController(t, "api", "worker")
-	// stop-all 执行两次：首次返回时状态可能尚未更新（process 包 TestStopReturnsAfterStateIsPublished 记录的已知缺陷），
-	// 第二次会排在状态更新之后，也顺带验证重复停止是幂等的。
+	// stop-all 执行两次：重复停止是幂等的。
 	output := runShell(t, NewShell(controller), strings.Join([]string{
 		"status", "START api", "status api", "restart api", "stop api", "start worker", "stop-all", "stop-all", "list", "exit", "",
 	}, "\n"))

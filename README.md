@@ -41,7 +41,7 @@ Windows 使用 `procctl.exe`。仓库的 `scripts/` 目录提供可复制到产�
 
 ## 配置
 
-配置采用 `version: 2` 的嵌套格式。duration 可写成 Go 时长字符串（如 `750ms`、`10s`、`5m`），也可写整数毫秒。相对路径统一以 YAML 文件所在目录为基准。
+配置采用 `version: 2` 的嵌套格式，一个文件只能包含一个 YAML 文档：`---` 之后还有内容时报错，而不是忽略写在那里的进程。整数字段（如 `maxAttempts`）不接受小数。duration 可写成 Go 时长字符串（如 `750ms`、`10s`、`5m`），也可写整数毫秒。相对路径统一以 YAML 文件所在目录为基准。
 
 ```yaml
 version: 2
@@ -138,7 +138,7 @@ processes:
 - `WAITING_DEPENDENCY`：已要求启动，正在等待依赖就绪。
 - `STARTING`：实例已启动，尚未通过首次健康检查。
 - `RUNNING`：实例运行且健康条件满足。
-- `STOPPING`：终止已发起，等待唯一的 `Wait` 退出事件确认。
+- `STOPPING`：终止已发起，等待唯一的 `Wait` 退出事件确认；主进程已退出、它启动的进程还在收尾时也显示为该状态。
 - `STOP_FAILED`：终止失败或等待退出确认超时；PID 记录和实例所有权不会被提前丢弃。
 - `BACKOFF`：崩溃后等待退避重启。
 - `FAILED`：启动、依赖或重试预算耗尽。
@@ -151,7 +151,7 @@ processes:
 
 关键保证：
 
-- 每个实例只有一个 goroutine 调用 `Wait`，进程退出事件是停止成功的唯一依据。
+- 每个实例只有一个 goroutine 调用 `Wait`，主进程的退出只以该事件为准；停止还要等它启动的进程也退出才算完成。
 - 每次启动递增 generation；旧实例的退出和健康结果会被丢弃。
 - 每次健康检查、重启和停止操作使用独立 token；即使底层探测不及时响应 context，取消后的结果也不能回写状态。
 - 手动 `stop` 会取消退避和健康检查，并覆盖尚未完成的 `start`/`restart`。
@@ -201,7 +201,7 @@ min(maxDelay, initialDelay × multiplier^(n-1))
 - **停止该进程时**（`stop`/`ctl stop <name>`、`stop-all`、关闭控制器）把它们一并停掉，与停止一个运行中的实例同等对待：配置了 `shutdown.command` 就先执行它并在 `shutdown.timeout` 内等待它们退出，否则发送终止信号后等待 `shutdown.timeout`，到期仍存活的强制终止。期间进程状态显示为 `STOPPING`。有残留进程未能终止时这次停止报错，记录保留，再次停止或下次启动时继续处理。
 - 既没有再次启动、也没有被停止时（`never` 策略、`on-failure` 下以退出码 `0` 结束、重试次数用尽），残留进程保持运行。
 - 控制器异常退出、来不及执行停止流程时，残留进程由控制器下次启动时（或控制器未运行时执行 `procctl stop`）的遗留进程清理按 `pids.json` 中的记录终止。
-- 主进程还在运行时的停止不涉及上述记录：停止流程本身就会终止整棵进程树。
+- 主进程还在运行时的停止会终止整棵进程树：主进程先退出的，等它启动的进程也退出（最多约 2 秒，之后强制终止）才算停止完成，见「优雅关闭与进程树」。
 
 识别范围：Windows 上从已退出的主进程按父子关系向下查找；Unix 上是主进程所在进程组的成员。Unix 上自行脱离进程组的子进程（`setsid`、双重 fork 的守护进程）无法识别，需要用 `cleanup.commandLineKeywords` 兜底。
 
@@ -251,6 +251,7 @@ Controller 启动前以及离线执行 `stop` 时会清理上次异常退出留�
 
 - 配置了 `shutdown.command`：Supervisor 先执行它，并在 `shutdown.timeout` 内等待实例退出；到期仍存活时发送终止信号，再保留 2 秒后强制终止。
   - 命令以非零状态结束时记录 WARN，仍按上述流程等待：有些关闭方式本来如此（例如请求发出后服务端立即断开连接）。
+  - 实例已经退出而命令还没有结束时，不再等待并终止该命令，以免它误伤随后启动的新实例。
   - 命令根本无法执行（不存在、没有执行权限）时记录 WARN，不再空等，直接发送终止信号，并把 `shutdown.timeout` 的剩余时长留给信号之后的等待。
 - 未配置 `shutdown.command`：直接发送终止信号，在 `shutdown.timeout` 内等待整棵进程树退出，到期才强制终止。
 
@@ -259,11 +260,11 @@ Controller 启动前以及离线执行 `stop` 时会清理上次异常退出留�
 - Unix：向独立进程组发送 `SIGTERM`，强制终止使用 `SIGKILL`。
 - Windows：`taskkill /T` 向进程树的顶层窗口发送关闭请求，GUI 程序可以收到；控制台程序通常收不到（取决于系统的控制台宿主），此时不做等待，直接 `taskkill /T /F` 强制终止。需要优雅停止 Windows 上的控制台服务时，必须配置 `shutdown.command`。`taskkill` 和 `shutdown.command` 都以无窗口方式运行，后台控制器执行它们时不会在桌面上闪出控制台窗口。
 
-主进程退出后，进程树中残留的子进程最多再保留 2 秒就会被强制终止。用 shell 脚本包装启动、且脚本先于真实服务退出时会受此限制；应直接配置真实可执行文件，或在脚本中用 `exec` 启动服务。
+主进程退出后，进程树中残留的子进程最多再保留 2 秒就会被强制终止，它们全部退出后停止才算完成；这同样适用于 `shutdown.command` 只让主进程退出的情况。有子进程未能终止时停止报错，PID 记录保留，再次停止或下次启动时继续处理。用 shell 脚本包装启动、且脚本先于真实服务退出时会受此限制；应直接配置真实可执行文件，或在脚本中用 `exec` 启动服务。
 
 停止时实例的主进程已经自行退出、只剩它启动的进程在运行的，同样按本节的流程停止这些进程，见「主进程自行退出后留下的子进程」。
 
-停止只有在 `Wait` 确认实例退出后才进入 `STOPPED`。终止调用报错或确认超时会进入 `STOP_FAILED` 并保留 PID 注册记录，避免“状态显示已停止但进程仍运行”。
+停止只有在 `Wait` 确认主进程退出、且对它留下的子进程的收尾结束后才进入 `STOPPED`。终止调用报错或确认超时会进入 `STOP_FAILED` 并保留 PID 注册记录，避免“状态显示已停止但进程仍运行”。
 
 ## CLI 与服务
 
@@ -284,7 +285,7 @@ Controller 启动前以及离线执行 `stop` 时会清理上次异常退出留�
 | 配置重载 | Shell 内的 `reload` | 另开终端执行 `procctl reload` |
 | 典型用途 | 手动观察与逐进程控制 | 前台观察输出、调试 |
 
-两种前台模式收到首个 `SIGINT`/`SIGTERM` 都会优雅关闭，再次收到信号则强制退出。
+两种前台模式收到首个 `SIGINT`/`SIGTERM` 都会优雅关闭，再次收到信号则强制退出。Unix 上关闭终端或 SSH 断开时收到的 `SIGHUP` 同样触发优雅关闭（但不作为强制退出的第二个信号）；用 `nohup` 启动时忽略它。
 
 控制器主流程发生未预期的 panic 时，会记录堆栈、按正常关闭流程停止受管进程，并以退出码 `2` 结束，systemd 的 `Restart=on-failure` 会据此重新拉起。
 
@@ -301,10 +302,13 @@ procctl ctl restart <name>
 procctl ctl stop-all
 procctl [config.yml]              # 前台交互模式
 procctl [config.yml] --daemon     # 前台守护模式
-procctl install | uninstall
+procctl install [config.yml] [--workdir <目录>]
+procctl uninstall [--workdir <目录>]
 ```
 
-`[config.yml]` 是配置文件路径的占位符，可省略：省略时默认加载当前目录下的 `processes.yml`，不存在则回退到 `config.yml`。仓库根目录自带 `processes.yml`，因此快速开始中 `./procctl processes.yml` 与省略参数等价。
+`[config.yml]` 是配置文件路径的占位符，可省略：省略时默认加载当前目录下的 `processes.yml`，不存在则回退到 `config.yml`。仓库根目录自带 `processes.yml`，因此快速开始中 `./procctl processes.yml` 与省略参数等价。配置文件恰好与某个操作同名（如 `start`）时，用 `--config <文件>` 指定。
+
+`--workdir` 只能与 `install`、`uninstall` 一起使用，此时省略配置文件的默认值也取自该目录。其他操作始终作用于当前目录，带上 `--workdir` 会按用法错误处理，而不是忽略它去操作当前目录的产品。
 
 `stop` 和 `restart` 省略配置文件、且控制器正在运行时，沿用控制器实际加载的那一份配置（`procctl status` 会显示其路径），而不是当前目录下的默认配置：用 `procctl start custom.yml` 启动的产品，之后直接 `procctl restart` 仍以 `custom.yml` 重启，`stop --force` 也按它清理受管进程。命令行显式指定的配置文件始终优先。
 
@@ -359,11 +363,13 @@ procctl install | uninstall
 
 是否已登记按“当前目录对应的服务名存在，且该服务登记的产品目录就是当前目录”判断（Windows 读取服务命令行中的 `--workdir`，Linux 读取 unit 的 `WorkingDirectory`），只需查询权限，不要求管理员/root。
 
-Windows 服务安装时会配置故障恢复策略：控制器进程异常退出（崩溃、被强制结束）后，服务管理器依次在 5 秒、30 秒后重启服务，此后每分钟重试一次；服务连续正常运行 1 小时后失败计数清零。重新拉起的控制器会先清理上次留下的受管进程再重新启动它们。通过 `net stop` 或 `procctl stop` 正常停止的服务不会被重新拉起。作用与 Linux unit 中的 `Restart=on-failure` 相同。早期版本安装的服务没有恢复策略，升级后需执行 `uninstall` 再 `install`。
+Windows 服务安装时会配置故障恢复策略：控制器进程异常退出（崩溃、被强制结束）后，服务管理器依次在 5 秒、30 秒后重启服务，此后每分钟重试一次；服务连续正常运行 1 小时后失败计数清零。重新拉起的控制器会先清理上次留下的受管进程再重新启动它们。通过 `net stop` 或 `procctl stop` 正常停止的服务不会被重新拉起。作用与 Linux unit 中的 `Restart=on-failure` 相同，也包括服务启动时初始化失败（如配置无效）的情况。早期版本安装的服务没有恢复策略，或恢复策略不包括初始化失败，升级后需执行 `uninstall` 再 `install`。
 
 Linux 的 unit 使用 `KillMode=mixed`：`systemctl stop` 只向 procctl 发送 `SIGTERM`，由它按依赖逆序关闭受管进程并执行 `shutdown.command`；`TimeoutStopSec` 为 180 秒，大于控制器自身 2 分钟的关闭预算。早期版本安装的 unit 不含这两项，升级后需执行 `uninstall` 再 `install` 重新生成。
 
 `stop --force` 只会在确认目标 PID 的可执行文件与当前 `procctl` 相同后强制终止 Controller，随后持有实例锁执行遗留进程清理。
+
+控制器占着实例锁却不应答 RPC（失去响应，或是不提供 RPC 的前台交互模式）时，`stop`、`restart` 不会把它当作未运行，而是报错并以退出码 `1` 结束；加上 `--force` 时从 `status.json` 取得它的 PID，除可执行文件外还要求它的创建时间早于该文件的写入时间，都符合才强制终止，否则拒绝操作。
 
 ## 日志与环境变量
 
@@ -409,5 +415,8 @@ process/            Controller、ProcessSupervisor、Runner、Prober、清理和
 internal/localrpc/  Unix socket / Windows named pipe RPC
 internal/app/       运行期、状态快照、RPC handler 和日志
 internal/control/   start/stop/status/restart/reload/ctl 外部命令
+internal/service/   Windows 服务与 systemd 的安装、卸载和运行
+internal/platform/  后台进程启动等平台差异
+internal/atomicfile/ 状态文件与 PID 注册表的原子替换
 cli/                前台交互 Shell
 ```

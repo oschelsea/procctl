@@ -2,6 +2,7 @@ package process
 
 import (
 	"context"
+	"runtime"
 	"time"
 
 	gopsprocess "github.com/shirou/gopsutil/v4/process"
@@ -131,4 +132,21 @@ func (t *leftoverTree) terminate(ctx context.Context, grace time.Duration) {
 		return
 	}
 	terminateLeftoverTree(ctx, t.leaderPID, t.members, grace)
+	// 强制终止是异步生效的，稍等片刻，使调用方随后的确认反映结果。
+	deadline := time.Now().Add(2 * time.Second)
+	for len(t.alivePids()) > 0 && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// reap 用于停止流程中主进程已经退出之后：成员最多再保留 leftoverTreeGrace，之后强制终止。
+func (t *leftoverTree) reap(ctx context.Context) {
+	if runtime.GOOS != "windows" {
+		t.terminate(ctx, leftoverTreeGrace)
+		return
+	}
+	// Windows 上的控制台程序收不到终止请求，terminate 会立即强制终止；
+	// 它们可能正随主进程一起收尾，先给同样长的时间自行退出。
+	waitTreeGone(ctx, func() bool { return len(t.alivePids()) > 0 }, leftoverTreeGrace)
+	t.terminate(ctx, 0)
 }

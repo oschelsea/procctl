@@ -166,7 +166,7 @@ func TestE2EExitCodes(t *testing.T) {
 	p := newE2EProduct(t)
 	p.expect(0, []string{"--version"}, "procctl "+version)
 	p.expect(0, []string{"--help"}, "用法")
-	for _, args := range [][]string{{"--bogus"}, {"start", "stop"}, {"ctl"}, {"ctl", "restart"}, {"--config"}} {
+	for _, args := range [][]string{{"--bogus"}, {"start", "stop"}, {"ctl"}, {"ctl", "restart"}, {"--config"}, {"start", "--workdir", p.dir}} {
 		p.expect(2, args, "错误", "用法")
 	}
 	if entries, err := os.ReadDir(p.dir); err != nil || len(entries) != 0 {
@@ -178,6 +178,12 @@ func TestE2EExitCodes(t *testing.T) {
 	p.expect(1, []string{"start"}, "processes.yml", "无效")
 	p.expect(1, []string{"--daemon"}, "启动进程控制器失败")
 	p.expect(1, []string{"install"}, "")
+	// 登记其他目录的产品时，默认配置也在那个目录里找。
+	other := filepath.Join(p.dir, "other")
+	if err := os.Mkdir(other, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	p.expect(1, []string{"install", "--workdir", other}, filepath.Join("other", "processes.yml"))
 	p.expect(1, []string{"--service", "--workdir", filepath.Join(p.dir, "missing")}, "切换工作目录失败")
 }
 
@@ -186,7 +192,7 @@ func TestE2EBackgroundLifecycle(t *testing.T) {
 	// 只有 config.yml 时作为默认配置。
 	p.write("config.yml", p.helperConfig("db", "web"))
 	p.expect(0, []string{"start"}, "均已就绪", "config.yml")
-	// 执行两次：重复停止是幂等的，并保证随后查询到的是更新后的状态。
+	// 执行两次：重复停止是幂等的。
 	p.expect(0, []string{"ctl", "stop", "web"})
 	p.expect(0, []string{"ctl", "stop", "web"})
 	p.expect(0, []string{"ctl", "status", "web"}, "STOPPED")
@@ -270,5 +276,62 @@ func TestE2EInteractiveMode(t *testing.T) {
 	}
 	if status := p.status(); status.State != "STOPPED" || !strings.HasSuffix(status.ConfigFile, "custom.yml") {
 		t.Errorf("status = %+v", status)
+	}
+}
+
+// 配置文件恰好与某个操作同名：用 --config 指定后，拉起的后台控制器也要把它当作配置文件。
+func TestE2EConfigFileNamedLikeAnOperation(t *testing.T) {
+	p := newE2EProduct(t)
+	p.write("start", p.helperConfig("web"))
+	p.expect(0, []string{"start", "--config", "start"}, "均已就绪", "web")
+	p.expect(0, []string{"restart"}, "均已就绪")
+	p.expect(0, []string{"stop"}, "已停止")
+}
+
+// 前台交互模式：控制器不提供 RPC。stop 要如实说明它还在运行；--force 则终止它并清理受管进程。
+func TestE2EStopInteractiveController(t *testing.T) {
+	p := newE2EProduct(t)
+	p.write("processes.yml", p.helperConfig("web"))
+	cmd := exec.Command(p.exe)
+	cmd.Dir = p.dir
+	for _, item := range os.Environ() {
+		if !strings.HasPrefix(item, "DATA_DIR=") && !strings.HasPrefix(item, "LOGGING_DIR=") {
+			cmd.Env = append(cmd.Env, item)
+		}
+	}
+	input, err := cmd.StdinPipe() // 保持打开：交互 Shell 一直等待输入
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	exited := make(chan struct{})
+	go func() { _ = cmd.Wait(); close(exited) }()
+	t.Cleanup(func() { _ = input.Close(); _ = cmd.Process.Kill(); <-exited })
+
+	managed := 0
+	for deadline := time.Now().Add(30 * time.Second); managed == 0; time.Sleep(50 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the managed process was not reported in status.json")
+		}
+		if status := app.ReadControllerStatus(filepath.Join(p.dir, "data")); status != nil && status.ControllerPid == cmd.Process.Pid {
+			for _, process := range status.Processes {
+				managed = max(managed, process.PID)
+			}
+		}
+	}
+	p.expect(1, []string{"stop"}, "没有响应本机 RPC", "--force")
+	if !model.IsPidAlive(cmd.Process.Pid) || !model.IsPidAlive(managed) {
+		t.Fatal("stop without --force terminated something")
+	}
+	p.expect(0, []string{"stop", "--force"}, "强制终止")
+	select {
+	case <-exited:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the controller survived stop --force")
+	}
+	if model.IsPidAlive(managed) {
+		t.Errorf("managed process %d survived stop --force", managed)
 	}
 }

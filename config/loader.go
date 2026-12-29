@@ -1,7 +1,9 @@
 package config
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -42,38 +44,60 @@ func (l *ConfigLoader) loadConfigAt(yamlContent, baseDir string) (*ControllerCon
 	// 先解析为节点树，在节点树上解析 ${key} / ${key:default} 占位符，
 	// 避免误解析 YAML 注释中的 ${...}，同时保留数值等类型的隐式转换。
 	var root yaml.Node
-	if err := yaml.Unmarshal([]byte(yamlContent), &root); err != nil {
+	decoder := yaml.NewDecoder(strings.NewReader(yamlContent))
+	if err := decoder.Decode(&root); err != nil && !errors.Is(err, io.EOF) {
 		return nil, fmt.Errorf("解析配置文件失败: %w", err)
 	}
 	if root.Kind != yaml.DocumentNode || len(root.Content) == 0 {
 		return nil, fmt.Errorf("配置文件为空")
 	}
+	if err := rejectExtraDocuments(decoder); err != nil {
+		return nil, err
+	}
 	if err := l.resolveNodePlaceholders(root.Content[0]); err != nil {
 		return nil, err
 	}
-	version := configVersion(root.Content[0])
-	if version == 0 {
-		return nil, fmt.Errorf("配置文件缺少 version 字段：旧版扁平格式已不再支持，请声明 version: %d", CurrentVersion)
-	}
-	if version != CurrentVersion {
-		return nil, fmt.Errorf("不支持的配置版本: %d", version)
+	if err := checkVersion(root.Content[0]); err != nil {
+		return nil, err
 	}
 	return l.decodeFile(root.Content[0], baseDir)
 }
 
-func configVersion(root *yaml.Node) int {
-	if root == nil || root.Kind != yaml.MappingNode {
-		return 0
-	}
-	for i := 0; i+1 < len(root.Content); i += 2 {
-		if root.Content[i].Value == "version" {
-			var version int
-			if err := root.Content[i+1].Decode(&version); err == nil {
-				return version
-			}
+// rejectExtraDocuments 拒绝第一个文档之后还有内容的文件：只有第一个文档会生效，
+// 写在 "---" 之后的进程若被静默忽略，用户会以为它们已在管理之中。末尾多出的空文档不影响。
+func rejectExtraDocuments(decoder *yaml.Decoder) error {
+	for {
+		var extra yaml.Node
+		if err := decoder.Decode(&extra); errors.Is(err, io.EOF) {
+			return nil
+		} else if err != nil {
+			return fmt.Errorf("解析配置文件失败: %w", err)
+		}
+		if len(extra.Content) > 0 && extra.Content[0].ShortTag() != "!!null" {
+			return fmt.Errorf("配置文件只能包含一个 YAML 文档：第 %d 行起的内容位于 \"---\" 之后，不会生效", extra.Content[0].Line)
 		}
 	}
-	return 0
+}
+
+// checkVersion 在严格解码之前检查 version，使旧格式的配置得到明确的提示，而不是一长串未知字段。
+func checkVersion(root *yaml.Node) error {
+	if root.Kind == yaml.MappingNode {
+		for i := 0; i+1 < len(root.Content); i += 2 {
+			value := root.Content[i+1]
+			if root.Content[i].Value != "version" || value.ShortTag() == "!!null" {
+				continue
+			}
+			var version yamlInt
+			if err := value.Decode(&version); err != nil {
+				return fmt.Errorf("第 %d 行的 version 无效：应为整数 %d（不加引号）", value.Line, CurrentVersion)
+			}
+			if version != CurrentVersion {
+				return fmt.Errorf("不支持的配置版本: %d", version)
+			}
+			return nil
+		}
+	}
+	return fmt.Errorf("配置文件缺少 version 字段：旧版扁平格式已不再支持，请声明 version: %d", CurrentVersion)
 }
 
 // resolveNodePlaceholders 递归解析节点树中标量节点的占位符（含 map 的键与值）。

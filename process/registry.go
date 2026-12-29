@@ -14,6 +14,7 @@ import (
 	gopsprocess "github.com/shirou/gopsutil/v4/process"
 
 	"procctl/config"
+	"procctl/internal/atomicfile"
 )
 
 // PidRecord PID 注册表记录。
@@ -59,6 +60,8 @@ func NewPidRegistry(path string) *PidRegistry {
 			slog.Warn("PID 注册表文件损坏，将重建", "path", path, "err", err)
 			r.records = nil
 		}
+	} else if !os.IsNotExist(err) {
+		slog.Warn("无法读取 PID 注册表，上次遗留的进程可能无法识别", "path", path, "err", err)
 	}
 	// 内容为 null 的文件能成功解析，但得到的是 nil map。
 	if r.records == nil {
@@ -216,12 +219,7 @@ func (r *PidRegistry) saveLocked() {
 		slog.Warn("序列化 PID 注册表失败", "err", err)
 		return
 	}
-	tmp := r.path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0644); err != nil {
-		slog.Warn("写入 PID 注册表失败", "path", r.path, "err", err)
-		return
-	}
-	if err := os.Rename(tmp, r.path); err != nil {
+	if err := atomicfile.Write(r.path, data); err != nil {
 		slog.Warn("更新 PID 注册表失败", "path", r.path, "err", err)
 	}
 }

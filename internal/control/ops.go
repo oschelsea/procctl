@@ -162,7 +162,8 @@ func RunStartOperation(configFile, dir string) int {
 		fmt.Fprintln(os.Stderr, "错误：无法定位当前可执行文件:", err)
 		return 1
 	}
-	cmd := platform.NewDetachedCommand(self, configFile, "--daemon")
+	// 用 --config 传递：配置文件恰好与某个操作同名（如 start）时，作为位置参数会被当成操作。
+	cmd := platform.NewDetachedCommand(self, "--config", configFile, "--daemon")
 	// 置 nil 由 os/exec 直接绑定 OS 的空设备，避免 Unix 下父进程退出关闭管道导致子进程触发 SIGPIPE
 	cmd.Stdout = nil
 	cmd.Stderr = nil
@@ -313,6 +314,35 @@ func runningControllerStatus(dir string) *localrpc.StatusPayload {
 	return response.Status
 }
 
+// instanceLocked 判断实例锁是否被占用，即本数据目录是否有控制器（或离线清理）正在运行。
+func instanceLocked(dir string) bool {
+	lock := flock.New(filepath.Join(dir, app.LockFileName))
+	locked, err := lock.TryLock()
+	if locked {
+		_ = lock.Unlock()
+	}
+	return err == nil && !locked
+}
+
+// unresponsiveControllerStatus 在控制器持有实例锁却不应答 RPC 时（失去响应，或是不提供 RPC 的前台交互模式），
+// 从它写下的 status.json 得到 PID 与配置文件；无法确认时返回 nil。
+func unresponsiveControllerStatus(dir string) *localrpc.StatusPayload {
+	recorded := app.ReadControllerStatus(dir)
+	if recorded == nil || recorded.ControllerPid <= 0 || recorded.State == "STOPPED" {
+		return nil
+	}
+	proc, err := gopsprocess.NewProcess(int32(recorded.ControllerPid))
+	if err != nil {
+		return nil
+	}
+	// 写下这份状态的进程必然早于它创建；晚于它创建的，是 PID 被复用后的另一个进程。
+	createTime, err := proc.CreateTime()
+	if err != nil || createTime > recorded.UpdatedAt.Add(2*time.Second).UnixMilli() {
+		return nil
+	}
+	return &localrpc.StatusPayload{ControllerPID: recorded.ControllerPid, State: recorded.State, ConfigFile: recorded.ConfigFile}
+}
+
 // effectiveConfigFile 决定 stop/restart 实际使用的配置文件。
 //
 // 命令行显式指定的配置文件始终优先；未指定时沿用运行中控制器加载的那一份。
@@ -343,13 +373,23 @@ func sameFilePath(a, b string) bool {
 // RunStopOperation 停止控制器及全部受管进程。configExplicit 表示 configFile 是否由用户在命令行显式指定。
 func RunStopOperation(configFile string, configExplicit bool, dir string, force bool) int {
 	status := runningControllerStatus(dir)
-	if status == nil {
+	if status == nil && !instanceLocked(dir) {
 		fmt.Println("控制器未运行，清理可能残留的进程...")
 		return runCleanupLocked(configFile, dir)
 	}
+	if status == nil {
+		if !force {
+			fmt.Fprintln(os.Stderr, "错误：控制器仍在运行，但没有响应本机 RPC（前台交互模式不提供 RPC，请在它的终端中退出）；可使用 --force 强制终止")
+			return ExitError
+		}
+		if status = unresponsiveControllerStatus(dir); status == nil {
+			fmt.Fprintln(os.Stderr, "错误：控制器仍在运行且没有响应本机 RPC，但无法从状态文件确认它的 PID，拒绝强制终止")
+			return ExitError
+		}
+		fmt.Fprintln(os.Stderr, "控制器没有响应本机 RPC，强制终止")
+		return killController(status, configFile, configExplicit, dir)
+	}
 	pid := status.ControllerPID
-	// 强制终止控制器后要按它实际加载的配置清理受管进程，必须趁它还能应答时确定。
-	cleanupConfig, fromController := effectiveConfigFile(configFile, configExplicit, status)
 	response, err := rpcCall(dir, "shutdown", "", 5*time.Second)
 	shutdownRequested := err == nil && response.OK
 	if !shutdownRequested {
@@ -376,6 +416,13 @@ func RunStopOperation(configFile string, configExplicit bool, dir string, force 
 			return 1
 		}
 	}
+	return killController(status, configFile, configExplicit, dir)
+}
+
+// killController 确认身份后强制终止控制器，再按它实际加载的配置清理受管进程。
+func killController(status *localrpc.StatusPayload, configFile string, configExplicit bool, dir string) int {
+	pid := status.ControllerPID
+	cleanupConfig, fromController := effectiveConfigFile(configFile, configExplicit, status)
 	if !sameExecutable(pid) {
 		fmt.Fprintln(os.Stderr, "错误：控制器 PID 身份校验失败，拒绝强制终止")
 		return 1
@@ -417,7 +464,11 @@ func RunRestartOperation(configFile string, configExplicit bool, dir string, for
 		return 1
 	}
 	// 同样必须在停止之前确定：控制器退出后就无从得知它用的是哪份配置。
-	effective, fromController := effectiveConfigFile(configFile, configExplicit, runningControllerStatus(dir))
+	status := runningControllerStatus(dir)
+	if status == nil && force && instanceLocked(dir) {
+		status = unresponsiveControllerStatus(dir)
+	}
+	effective, fromController := effectiveConfigFile(configFile, configExplicit, status)
 	if fromController {
 		fmt.Printf("未指定配置文件，沿用控制器当前使用的配置: %s\n", effective)
 	}

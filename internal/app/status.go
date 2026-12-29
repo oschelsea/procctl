@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"procctl/internal/atomicfile"
 	"procctl/process"
 )
 
@@ -186,12 +187,7 @@ func (w *StatusWriter) write(st *ControllerStatus) {
 		slog.Warn("创建状态目录失败", "path", w.path, "err", err)
 		return
 	}
-	tmp := w.path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0644); err != nil {
-		slog.Warn("写入状态文件失败", "path", w.path, "err", err)
-		return
-	}
-	if err := os.Rename(tmp, w.path); err != nil {
+	if err := atomicfile.Write(w.path, data); err != nil {
 		slog.Warn("更新状态文件失败", "path", w.path, "err", err)
 	}
 }

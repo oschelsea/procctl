@@ -27,6 +27,11 @@ func TestParseArgsOperations(t *testing.T) {
 		{[]string{"my.yml", "--daemon"}, "", "my.yml", true, true, false, false, ""},
 		{[]string{"install"}, "install", "processes.yml", false, false, false, false, ""},
 		{[]string{"uninstall"}, "uninstall", "processes.yml", false, false, false, false, ""},
+		{[]string{"install", "--workdir", "../b"}, "install", "processes.yml", false, false, false, false, "../b"},
+		{[]string{"uninstall", "--workdir=../b"}, "uninstall", "processes.yml", false, false, false, false, "../b"},
+		// 配置文件与操作同名时用 --config 指定。
+		{[]string{"--config", "start", "--daemon"}, "", "start", true, true, false, false, ""},
+		{[]string{"start", "--config=stop"}, "start", "stop", true, false, false, false, ""},
 		{[]string{"--service", "--workdir", "D:/products/a", "--config", "a.yml"}, "", "a.yml", true, false, false, true, "D:/products/a"},
 		{[]string{"--service", "--workdir=D:/products/b", "--config=b.yml"}, "", "b.yml", true, false, false, true, "D:/products/b"},
 	}
@@ -51,6 +56,12 @@ func TestParseArgsOperations(t *testing.T) {
 		{"--config=a.yml", "b.yml"},
 		{"--config="},
 		{"--workdir="},
+		// --workdir 只对登记服务有意义：其他操作若忽略它照常执行，就会落到当前目录的产品上。
+		{"--workdir", "../b"},
+		{"--workdir", "../b", "start"},
+		{"stop", "--force", "--workdir=../b"},
+		{"--daemon", "--workdir", "../b"},
+		{"--workdir", "../b", "status"},
 	}
 	for _, args := range invalidCases {
 		if _, err := parseArgs(args); err == nil {
@@ -128,5 +139,17 @@ func TestResolveDefaultConfigFile(t *testing.T) {
 	}
 	if got := resolveDefaultConfigFile(); got != "processes.yml" {
 		t.Fatalf("both present: got %q, want processes.yml", got)
+	}
+
+	// install --workdir 登记另一个产品：默认配置取自那个目录，不受当前目录里有什么影响。
+	other := t.TempDir()
+	if got, want := defaultConfigFileIn(other), filepath.Join(other, "processes.yml"); got != want {
+		t.Fatalf("empty product directory: got %q, want %q", got, want)
+	}
+	if err := os.WriteFile(filepath.Join(other, "config.yml"), []byte("version: 2\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := defaultConfigFileIn(other), filepath.Join(other, "config.yml"); got != want {
+		t.Fatalf("product with config.yml: got %q, want %q", got, want)
 	}
 }

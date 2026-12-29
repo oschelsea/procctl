@@ -3,6 +3,7 @@
 package service
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -68,11 +69,16 @@ func TestServiceHandlerLifecycle(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
-			rt, err := app.NewControllerRuntime(writeServiceConfig(t, dir), dir)
-			if err != nil {
-				t.Fatal(err)
+			configFile := writeServiceConfig(t, dir)
+			ready := make(chan *app.ControllerRuntime, 1)
+			initialize := func() (*app.ControllerRuntime, error) {
+				rt, err := initializeServiceRuntime(configFile, dir)
+				if err == nil {
+					t.Cleanup(rt.DoShutdown)
+					ready <- rt
+				}
+				return rt, err
 			}
-			t.Cleanup(rt.DoShutdown)
 			requests, statuses := make(chan svc.ChangeRequest), make(chan svc.Status, 16)
 			type result struct {
 				specific bool
@@ -80,7 +86,7 @@ func TestServiceHandlerLifecycle(t *testing.T) {
 			}
 			done := make(chan result, 1)
 			go func() {
-				specific, code := (&procctlServiceHandler{rt: rt}).Execute(nil, requests, statuses)
+				specific, code := (&procctlServiceHandler{initialize: initialize}).Execute(nil, requests, statuses)
 				done <- result{specific, code}
 			}()
 			if got := nextStatus(t, statuses); got.State != svc.StartPending {
@@ -98,7 +104,7 @@ func TestServiceHandlerLifecycle(t *testing.T) {
 				}
 			}
 			pid := waitManagedPid(t, dir)
-			stop(rt, requests)
+			stop(<-ready, requests)
 			if got := nextStatus(t, statuses); got.State != svc.StopPending || got.WaitHint == 0 || got.CheckPoint == 0 {
 				t.Fatalf("status while stopping = %+v", got)
 			}
@@ -174,6 +180,84 @@ func TestRunServiceFailures(t *testing.T) {
 	if records := process.NewPidRegistry(filepath.Join(dataDir, app.PidRegistryFileName)).All(); len(records) != 0 {
 		t.Errorf("processes left behind: %+v", records)
 	}
+}
+
+// 初始化可能很久：清理上次遗留的进程要等到它们的 shutdown.timeout。期间必须持续上报进度，
+// 否则服务管理器会认为服务没有响应；完成之前也不能报告 Running。
+func TestServiceReportsProgressWhileInitializing(t *testing.T) {
+	previous := serviceHeartbeatInterval
+	serviceHeartbeatInterval = 20 * time.Millisecond
+	t.Cleanup(func() { serviceHeartbeatInterval = previous })
+
+	release := make(chan struct{})
+	handler := &procctlServiceHandler{initialize: func() (*app.ControllerRuntime, error) {
+		<-release
+		return nil, errors.New("初始化失败")
+	}}
+	requests, statuses := make(chan svc.ChangeRequest), make(chan svc.Status, 16)
+	type result struct {
+		specific bool
+		code     uint32
+	}
+	done := make(chan result, 1)
+	go func() {
+		specific, code := handler.Execute(nil, requests, statuses)
+		done <- result{specific, code}
+	}()
+	var last uint32
+	for range 4 {
+		got := nextStatus(t, statuses)
+		if got.State != svc.StartPending || got.CheckPoint <= last || got.WaitHint == 0 || got.Accepts != 0 {
+			t.Fatalf("status while initializing = %+v after checkpoint %d", got, last)
+		}
+		last = got.CheckPoint
+	}
+	requests <- svc.ChangeRequest{Cmd: svc.Interrogate}
+	close(release)
+	select {
+	case got := <-done:
+		// 非零退出码让服务管理器执行恢复策略。
+		if !got.specific || got.code == 0 {
+			t.Errorf("Execute = %+v, want a failure", got)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("the service did not give up after initialization failed")
+	}
+	for len(statuses) > 0 {
+		if got := <-statuses; got.State != svc.StartPending {
+			t.Errorf("a service that failed to initialize reported %+v", got)
+		}
+	}
+	if handler.err == nil {
+		t.Error("the initialization error was lost")
+	}
+}
+
+// 初始化的每一步失败都要释放已占用的资源，恢复策略随后拉起的新进程才能成功。
+func TestInitializeServiceRuntimeFailures(t *testing.T) {
+	dir := t.TempDir()
+	broken := filepath.Join(t.TempDir(), "broken.yml")
+	if err := os.WriteFile(broken, []byte("version: 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if rt, err := initializeServiceRuntime(broken, dir); err == nil || rt != nil {
+		t.Fatalf("broken config: %v, %v", rt, err)
+	}
+	configFile := writeServiceConfig(t, dir)
+	first, err := initializeServiceRuntime(configFile, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// RPC 端点被占用：第二个实例失败，且不影响第一个。
+	if rt, err := initializeServiceRuntime(configFile, dir); err == nil || rt != nil {
+		t.Fatalf("occupied RPC endpoint: %v, %v", rt, err)
+	}
+	first.DoShutdown()
+	again, err := initializeServiceRuntime(configFile, dir)
+	if err != nil {
+		t.Fatalf("after the endpoint is released: %v", err)
+	}
+	again.DoShutdown()
 }
 
 func captureServiceStderr(t *testing.T, fn func()) string {

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"procctl/internal/app"
@@ -108,6 +109,10 @@ func parseArgs(args []string) (*options, error) {
 			opts.configExplicit = true
 		}
 	}
+	// 其他操作只认当前目录。若忽略 --workdir 照常执行，stop 之类的操作会落到另一个产品上。
+	if opts.workdir != "" && !opts.serviceMode && opts.operation != "install" && opts.operation != "uninstall" {
+		return nil, fmt.Errorf("--workdir 只能与 install、uninstall 一起使用；其他操作请先切换到产品目录")
+	}
 	return opts, nil
 }
 
@@ -142,14 +147,16 @@ func parseCtlArgs(opts *options, args []string) error {
 
 // resolveDefaultConfigFile 决定未显式指定配置文件时的默认文件：
 // 优先 processes.yml，不存在时回退到 config.yml。
-func resolveDefaultConfigFile() string {
-	if fileExists("processes.yml") {
-		return "processes.yml"
+func resolveDefaultConfigFile() string { return defaultConfigFileIn("") }
+
+// defaultConfigFileIn 按同样的规则在 dir（为空表示当前目录）中选择默认配置文件。
+func defaultConfigFileIn(dir string) string {
+	for _, name := range []string{"processes.yml", "config.yml"} {
+		if path := filepath.Join(dir, name); fileExists(path) {
+			return path
+		}
 	}
-	if fileExists("config.yml") {
-		return "config.yml"
-	}
-	return "processes.yml"
+	return filepath.Join(dir, "processes.yml")
 }
 
 func fileExists(path string) bool {
@@ -189,9 +196,10 @@ func main() {
 		os.Exit(service.RunService(opts.configFile, opts.workdir))
 	}
 
-	// 未显式指定配置文件时，默认使用 processes.yml，不存在时回退到 config.yml
+	// 未显式指定配置文件时，默认使用 processes.yml，不存在时回退到 config.yml。
+	// install --workdir 登记的是另一个产品目录，默认配置也要取自那里，而不是当前目录。
 	if !opts.configExplicit {
-		opts.configFile = resolveDefaultConfigFile()
+		opts.configFile = defaultConfigFileIn(opts.workdir)
 	}
 
 	// 运维操作与后台控制器写同一个日志文件，滚动只由控制器负责。
@@ -252,6 +260,6 @@ func printUsage() {
 	fmt.Println("  procctl --help | --version          帮助 / 版本号")
 	fmt.Println()
 	fmt.Println("配置文件默认为当前目录下的 processes.yml（不存在时回退 config.yml）；数据目录默认为 data/。")
-	fmt.Println("install/uninstall 必须在产品根目录执行，服务名基于目录名生成。")
+	fmt.Println("install/uninstall 作用于当前目录（或 --workdir <目录> 指定的产品根目录），服务名基于目录名生成。")
 	fmt.Println("交互模式下输入 'help' 查看可用命令。")
 }

@@ -232,14 +232,14 @@ func start(configFile string, daemonMode bool, dir string, unlock func()) (code 
 
 	// 信号处理：第一个信号触发优雅退出；再次收到信号则强制退出
 	sigCh := make(chan os.Signal, 2)
-	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	signal.Notify(sigCh, shutdownSignals()...)
 	go func() {
 		defer recoverPanic("信号处理")
 		sig := <-sigCh
 		slog.Info(fmt.Sprintf("收到关闭信号 %s，正在退出...", sig))
 		go func() {
 			defer recoverPanic("强制退出信号处理")
-			sig2 := <-sigCh
+			sig2 := waitForceSignal(sigCh)
 			slog.Warn(fmt.Sprintf("再次收到信号 %s，强制退出", sig2))
 			os.Exit(1)
 		}()
@@ -277,6 +277,29 @@ func start(configFile string, daemonMode bool, dir string, unlock func()) (code 
 	shell.Run()
 	rt.DoShutdown()
 	return 0
+}
+
+// shutdownSignals 返回触发优雅关闭的信号。
+//
+// 包括 SIGHUP：前台运行时关闭终端或 SSH 断开会收到它，默认动作是立即终止控制器，
+// 而受管进程在各自的进程组中收不到它，会全部变成无人看管的遗留进程（Windows 关闭控制台时收到的是 SIGTERM）。
+// 用 nohup 启动时 SIGHUP 已被设为忽略，重新注册会使 nohup 失效，因此保持忽略。
+func shutdownSignals() []os.Signal {
+	signals := []os.Signal{syscall.SIGINT, syscall.SIGTERM}
+	if !signal.Ignored(syscall.SIGHUP) {
+		signals = append(signals, syscall.SIGHUP)
+	}
+	return signals
+}
+
+// waitForceSignal 等待要求强制退出的第二个信号。SIGHUP 不算：关闭终端时 shell 与内核可能各发一次，
+// 并不表示用户等不及优雅关闭。
+func waitForceSignal(signals <-chan os.Signal) os.Signal {
+	for {
+		if sig := <-signals; sig != syscall.SIGHUP {
+			return sig
+		}
+	}
 }
 
 // LoadConfig 加载控制器配置文件。

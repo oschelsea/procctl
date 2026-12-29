@@ -42,7 +42,8 @@ StandardError=journal
 
 [Install]
 WantedBy=multi-user.target
-`, escapeSystemdSpecifier(absDir), escapeSystemdSpecifier(absDir), quoteSystemdExecArg(exe), quoteSystemdExecArg(absConfig), systemdStopTimeoutSec())
+`, escapeSystemdSpecifier(absDir), escapeSystemdSpecifier(absDir), quoteSystemdExecArg(exe),
+		escapeSystemdVariable(quoteSystemdExecArg(absConfig)), systemdStopTimeoutSec())
 }
 
 // systemdUnitWorkingDirectory 从 unit 文件内容中取出 WorkingDirectory（还原 "%%" 转义）。
@@ -66,6 +67,12 @@ func systemdUnitWorkingDirectory(unit string) (string, bool) {
 // escapeSystemdSpecifier 将 systemd unit 值中的 "%" 转义为 "%%"，避免触发 specifier 展开。
 func escapeSystemdSpecifier(value string) string {
 	return strings.ReplaceAll(value, "%", "%%")
+}
+
+// escapeSystemdVariable 将 ExecStart 参数中的 "$" 转义为 "$$"，避免被当作环境变量展开。
+// 只用于参数：systemd 不对可执行文件路径做变量展开，转义后反而找不到文件。
+func escapeSystemdVariable(value string) string {
+	return strings.ReplaceAll(value, "$", "$$")
 }
 
 // quoteSystemdExecArg 为 systemd ExecStart 参数转义反斜杠、双引号和百分号。

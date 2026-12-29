@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/gofrs/flock"
@@ -21,33 +20,46 @@ import (
 	"procctl/internal/app"
 )
 
+// serviceHeartbeatInterval 启动、停止期间向服务管理器上报进度的间隔；测试中可缩短。
+var serviceHeartbeatInterval = 5 * time.Second
+
+// exitInitFailed 控制器初始化失败时报告给服务管理器的退出码。
+const exitInitFailed = 1
+
 // procctlServiceHandler 实现 Windows 服务的生命周期回调。
-// 服务启动后异步拉起控制器运行期，收到停止/关机请求时执行优雅关闭。
+// 服务启动后先初始化控制器运行期，再异步拉起受管进程；收到停止/关机请求时执行优雅关闭。
 type procctlServiceHandler struct {
-	rt        *app.ControllerRuntime
-	startOnce sync.Once
+	// initialize 创建控制器运行期，失败时自行记录日志并释放资源。
+	//
+	// 必须在连接服务管理器之后执行：它要先清理上次异常退出留下的进程，可能等到它们的 shutdown.timeout 用尽，
+	// 而服务进程启动后 30 秒内没有连接服务管理器就会被判定为启动失败并终止。
+	initialize func() (*app.ControllerRuntime, error)
+
+	rt  *app.ControllerRuntime
+	err error
 }
 
 func (h *procctlServiceHandler) Execute(args []string, r <-chan svc.ChangeRequest, statuses chan<- svc.Status) (bool, uint32) {
 	const cmdsAccepted = svc.AcceptStop | svc.AcceptShutdown
 
-	statuses <- svc.Status{State: svc.StartPending}
-	h.startOnce.Do(func() {
-		go h.rt.StartProcesses()
-	})
+	runWithHeartbeat(svc.StartPending, func() { h.rt, h.err = h.initialize() }, r, statuses)
+	if h.err != nil {
+		return true, exitInitFailed
+	}
+	go h.rt.StartProcesses()
 	statuses <- svc.Status{State: svc.Running, Accepts: cmdsAccepted}
 
 	for {
 		select {
 		case <-h.rt.ShutdownRequests():
-			h.shutdownWithHeartbeat(r, statuses)
+			runWithHeartbeat(svc.StopPending, h.rt.DoShutdown, r, statuses)
 			return false, 0
 		case c := <-r:
 			switch c.Cmd {
 			case svc.Interrogate:
 				statuses <- c.CurrentStatus
 			case svc.Stop, svc.Shutdown:
-				h.shutdownWithHeartbeat(r, statuses)
+				runWithHeartbeat(svc.StopPending, h.rt.DoShutdown, r, statuses)
 				return false, 0
 			default:
 				statuses <- c.CurrentStatus
@@ -56,20 +68,20 @@ func (h *procctlServiceHandler) Execute(args []string, r <-chan svc.ChangeReques
 	}
 }
 
-// shutdownWithHeartbeat 在 StopPending 期间定期递增 CheckPoint 上报 SCM，
-// 防止多进程优雅关闭超过 Windows 默认 20~30s 服务控制超时被强杀。
-func (h *procctlServiceHandler) shutdownWithHeartbeat(r <-chan svc.ChangeRequest, statuses chan<- svc.Status) {
+// runWithHeartbeat 执行 work，期间以 state（StartPending 或 StopPending）定期递增 CheckPoint 上报 SCM，
+// 防止清理遗留进程、多进程优雅关闭超过 Windows 默认 20~30s 服务控制超时被强杀。
+func runWithHeartbeat(state svc.State, work func(), r <-chan svc.ChangeRequest, statuses chan<- svc.Status) {
 	const waitHintMs = 30000
 	var checkPoint uint32 = 1
-	statuses <- svc.Status{State: svc.StopPending, CheckPoint: checkPoint, WaitHint: waitHintMs}
+	statuses <- svc.Status{State: state, CheckPoint: checkPoint, WaitHint: waitHintMs}
 
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		h.rt.DoShutdown()
+		work()
 	}()
 
-	ticker := time.NewTicker(5 * time.Second)
+	ticker := time.NewTicker(serviceHeartbeatInterval)
 	defer ticker.Stop()
 	for {
 		select {
@@ -77,10 +89,10 @@ func (h *procctlServiceHandler) shutdownWithHeartbeat(r <-chan svc.ChangeRequest
 			return
 		case <-ticker.C:
 			checkPoint++
-			statuses <- svc.Status{State: svc.StopPending, CheckPoint: checkPoint, WaitHint: waitHintMs}
+			statuses <- svc.Status{State: state, CheckPoint: checkPoint, WaitHint: waitHintMs}
 		case c := <-r:
 			if c.Cmd == svc.Interrogate {
-				statuses <- svc.Status{State: svc.StopPending, CheckPoint: checkPoint, WaitHint: waitHintMs}
+				statuses <- svc.Status{State: state, CheckPoint: checkPoint, WaitHint: waitHintMs}
 			}
 		}
 	}
@@ -115,23 +127,35 @@ func RunService(configFile, workdir string) int {
 	}
 	defer func() { _ = lock.Unlock() }()
 
-	rt, err := app.NewControllerRuntime(configFile, dataDir)
-	if err != nil {
-		slog.Error("启动控制器服务失败", "err", err)
-		return 1
+	handler := &procctlServiceHandler{initialize: func() (*app.ControllerRuntime, error) {
+		return initializeServiceRuntime(configFile, dataDir)
+	}}
+	runErr := svc.Run(productServiceName(dir), handler)
+	if runErr != nil {
+		slog.Error("Windows 服务运行失败", "err", runErr)
 	}
-	defer rt.DoShutdown()
-	if err := rt.StartRPC(dataDir); err != nil {
-		slog.Error("启动本机 RPC 服务失败", "err", err)
-		return 1
+	if handler.rt != nil {
+		handler.rt.DoShutdown()
 	}
-
-	serviceName := productServiceName(dir)
-	if err := svc.Run(serviceName, &procctlServiceHandler{rt: rt}); err != nil {
-		slog.Error("Windows 服务运行失败", "err", err)
+	if runErr != nil || handler.err != nil {
 		return 1
 	}
 	return 0
+}
+
+// initializeServiceRuntime 创建控制器运行期（含清理遗留进程）并启动本机 RPC。
+func initializeServiceRuntime(configFile, dataDir string) (*app.ControllerRuntime, error) {
+	rt, err := app.NewControllerRuntime(configFile, dataDir)
+	if err != nil {
+		slog.Error("启动控制器服务失败", "err", err)
+		return nil, err
+	}
+	if err := rt.StartRPC(dataDir); err != nil {
+		slog.Error("启动本机 RPC 服务失败", "err", err)
+		rt.DoShutdown()
+		return nil, err
+	}
+	return rt, nil
 }
 
 // LookupRegistration 查询 workdir（为空时取当前目录）是否已通过 install 登记为 Windows 服务。
@@ -229,6 +253,7 @@ const serviceFailureResetPeriod = time.Hour
 //
 // 没有恢复策略时，控制器一旦崩溃服务就停在“已停止”，受管进程也不再有人看管，直到下次开机。
 // 依次对应第 1、2 次失败；失败次数超过列表长度时服务管理器重复最后一项，即此后每分钟重试一次。
+// 控制器启动后初始化失败（配置无效、RPC 端点被占用等）同样按失败处理，见 RunInstallOperation。
 // 通过 net stop / procctl stop 正常停止的服务不算失败，不会被重新拉起。
 func serviceRecoveryActions() []mgr.RecoveryAction {
 	return []mgr.RecoveryAction{
@@ -309,7 +334,12 @@ func RunInstallOperation(configFile, workdir string) int {
 
 	// 恢复策略设置失败不影响服务本身可用，只是失去异常退出后的自动拉起，提示后继续。
 	recoveryConfigured := true
-	if err := s.SetRecoveryActions(serviceRecoveryActions(), uint32(serviceFailureResetPeriod/time.Second)); err != nil {
+	err = s.SetRecoveryActions(serviceRecoveryActions(), uint32(serviceFailureResetPeriod/time.Second))
+	if err == nil {
+		// 初始化失败时服务会报告错误后正常停止，而不是进程崩溃；默认只有崩溃才执行恢复动作。
+		err = s.SetRecoveryActionsOnNonCrashFailures(true)
+	}
+	if err != nil {
 		recoveryConfigured = false
 		fmt.Fprintln(os.Stderr, "警告：设置服务故障恢复策略失败，控制器异常退出后不会被自动重启:", err)
 	}
