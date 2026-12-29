@@ -222,3 +222,31 @@ func TestReloadOutcomeUnknownAction(t *testing.T) {
 		t.Fatalf("outcome = %q", got)
 	}
 }
+
+// 没写进程名的 start/stop/restart 立即报告用法问题：不去排队等正在进行的操作（那可能要等上几分钟），
+// 查询类命令在此期间同样可用。
+func TestShellReportsMissingNameWithoutWaitingForRunningOperation(t *testing.T) {
+	controller := newShellTestController(t, "api")
+	release := controller.Reserve() // 相当于有一个启停操作正在进行
+	defer release()
+	started := time.Now()
+	output := runShell(t, NewShell(controller), "start\nSTOP\nrestart  \nstatus\nexit\n")
+	if elapsed := time.Since(started); elapsed > 10*time.Second {
+		t.Fatalf("shell waited %s for the running operation", elapsed)
+	}
+	requireInOrder(t, output, "启动失败：未指定进程名称", "停止失败：未指定进程名称", "重启失败：未指定进程名称", "api", "status=STOPPED")
+}
+
+// stop-all 没能停下的进程逐个报告，且不得再说“已停止全部受管进程”。
+func TestShellStopAllReportsFailures(t *testing.T) {
+	controller := newShellTestController(t, "api", "worker")
+	shell := NewShell(controller)
+	requireInOrder(t, runShell(t, shell, "start api\nstart worker\nexit\n"), "启动 api 成功", "启动 worker 成功")
+	// 关闭流程已经开始：stop-all 被它接手，命令本身不能报告成功。
+	controller.BeginShutdown()
+	output := runShell(t, shell, "stop-all\nstart api\nexit\n")
+	requireInOrder(t, output, "停止 ", " 失败: ", "启动 api 失败: ")
+	if strings.Contains(output, "已停止全部受管进程") || strings.Contains(output, "成功") {
+		t.Errorf("stop-all reported success:\n%s", output)
+	}
+}

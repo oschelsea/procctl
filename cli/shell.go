@@ -52,11 +52,19 @@ func (s *Shell) Run() {
 	}
 }
 
+// shellActionLabels 作用于单个进程的命令在输出中使用的动作名。
+var shellActionLabels = map[string]string{"start": "启动", "stop": "停止", "restart": "重启"}
+
 func (s *Shell) processCommand(line string) {
 	command, name := splitShellCommand(line)
 	if name != "" && (command == "stop-all" || command == "reload") {
 		// 多半是想操作某一个进程，不能照常作用于全部进程。
 		fmt.Printf("%s 不接受参数: %s\n", command, name)
+		return
+	}
+	if name == "" && (command == "start" || command == "stop" || command == "restart") {
+		// 不带着空名称去调用控制器：那要先排队等正在进行的操作结束，才得到一句“进程不存在”。
+		s.printResult(shellActionLabels[command], name, nil)
 		return
 	}
 	timeout := processOpTimeout
@@ -71,11 +79,11 @@ func (s *Shell) processCommand(line string) {
 	case "status", "list":
 		s.showStatus(name)
 	case "start":
-		s.printResult("启动", name, s.controller.StartProcess(ctx, name))
+		s.printResult(shellActionLabels[command], name, s.controller.StartProcess(ctx, name))
 	case "stop":
-		s.printResult("停止", name, s.controller.StopProcess(ctx, name))
+		s.printResult(shellActionLabels[command], name, s.controller.StopProcess(ctx, name))
 	case "restart":
-		s.printResult("重启", name, s.controller.RestartProcess(ctx, name))
+		s.printResult(shellActionLabels[command], name, s.controller.RestartProcess(ctx, name))
 	case "stop-all":
 		// StopAll 只返回停止失败的进程；全部成功时也要给出明确反馈。
 		results := s.controller.StopAll(ctx)

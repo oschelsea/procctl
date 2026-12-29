@@ -16,7 +16,11 @@ import (
 // 退出码：0 表示新配置已生效且所有受影响的进程处理成功；1 表示配置未能加载或校验不通过
 // （此时没有任何进程受影响），或配置已生效但有进程处理失败。
 func RunReloadOperation(configFile string, configExplicit bool, dir string) int {
-	status := runningControllerStatus(dir)
+	status, err := queryControllerStatus(dir)
+	if rpcDenied(err) {
+		fmt.Fprintln(os.Stderr, "错误："+rpcDeniedMessage)
+		return ExitError
+	}
 	if status == nil {
 		fmt.Fprintln(os.Stderr, "错误：进程控制器未运行，无法重载配置（用 start 启动控制器）")
 		return ExitError

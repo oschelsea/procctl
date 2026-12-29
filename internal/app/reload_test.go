@@ -1,8 +1,10 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sort"
@@ -195,5 +197,60 @@ func TestRPCReloadRefusedDuringShutdown(t *testing.T) {
 	}
 	if !model.IsPidAlive(pid) {
 		t.Fatal("refused reload stopped the managed process")
+	}
+}
+
+// 重载轮到执行之前调用方的预算已经用完（另一个启停操作占着操作门），或者关闭流程已经开始：
+// 整体拒绝，一个进程都不动；日志说明被拒绝。之后照常可以重载。
+func TestReloadRejectedByControllerChangesNothing(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "processes.yml")
+	writeReloadConfig(t, configPath, reloadTestProcess{name: "alpha", revision: "1"}, reloadTestProcess{name: "beta", revision: "1"})
+	rt, err := NewControllerRuntime(configPath, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(rt.DoShutdown)
+	rt.StartProcesses()
+	before := runningPids(t, rt)
+	var logged bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logged, nil)))
+	defer slog.SetDefault(previous)
+
+	writeReloadConfig(t, configPath, reloadTestProcess{name: "alpha", revision: "2"}, reloadTestProcess{name: "gamma", revision: "1"})
+	release := rt.controller.Reserve()
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	response := rt.handleRPC(ctx, localrpc.Request{Method: "reload"})
+	cancel()
+	release()
+	if response.OK || response.Error == "" || len(response.Results) != 0 {
+		t.Fatalf("reload while another operation holds the gate = %+v", response)
+	}
+	if !strings.Contains(logged.String(), "重载配置被拒绝，未做任何变更") {
+		t.Errorf("rejection was not logged:\n%s", logged.String())
+	}
+	after := runningPids(t, rt)
+	if sortedNames(after) != "alpha,beta" || after["alpha"] != before["alpha"] || after["beta"] != before["beta"] {
+		t.Fatalf("a rejected reload touched the processes: before %v, after %v", before, after)
+	}
+
+	// 被拒绝的重载没有留下半生效的配置：再次重载按文件的当前内容完整生效。
+	ctx, cancel = context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	if response := rt.handleRPC(ctx, localrpc.Request{Method: "reload"}); !response.OK {
+		t.Fatalf("reload after the rejection = %+v", response)
+	}
+	final := runningPids(t, rt)
+	if sortedNames(final) != "alpha,gamma" || final["alpha"] == before["alpha"] {
+		t.Fatalf("processes after the second reload = %v (before %v)", final, before)
+	}
+	if !waitProcessGone(before["beta"]) {
+		t.Error("the removed process is still running")
+	}
+
+	// 关闭开始后直接调用 Reload（不经过 RPC 层的检查）同样被控制器拒绝。
+	rt.controller.BeginShutdown()
+	if results, err := rt.Reload(ctx); err == nil || results != nil || !strings.Contains(err.Error(), "正在关闭") {
+		t.Errorf("reload during shutdown = %+v, %v", results, err)
 	}
 }

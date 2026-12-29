@@ -1,8 +1,10 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -302,4 +304,53 @@ func TestRPCIsAvailableDuringLeftoverCleanup(t *testing.T) {
 
 func contextWithTimeout(timeout time.Duration) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.Background(), timeout)
+}
+
+// 守护模式下本机 RPC 起不来（端点被占用）时控制器无法被外部命令管理：不启动任何受管进程，以非零退出码结束，
+// 释放实例锁，并把状态文件落到 STOPPED。
+func TestDaemonExitsWhenRPCEndpointIsOccupied(t *testing.T) {
+	dir := t.TempDir()
+	configPath := filepath.Join(t.TempDir(), "processes.yml")
+	writeReloadConfig(t, configPath, reloadTestProcess{name: "web", revision: "1"})
+	// 另一个程序占着这个数据目录的 RPC 端点（但没有持有实例锁）。
+	occupant, err := localrpc.StartServer(dir, func(context.Context, localrpc.Request) localrpc.Response {
+		return localrpc.Response{OK: true, Error: "occupant"}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = occupant.Close(ctx)
+	}()
+	var logged bytes.Buffer
+	previous := slog.Default()
+	defer slog.SetDefault(previous)
+
+	exit := make(chan int, 1)
+	go func() {
+		slog.SetDefault(slog.New(slog.NewTextHandler(&logged, nil)))
+		exit <- RunController(configPath, true, dir)
+	}()
+	if code := waitExitCode(t, exit); code != 1 {
+		t.Fatalf("exit code = %d, want 1", code)
+	}
+	requireUnlocked(t, dir)
+	final := ReadControllerStatus(dir)
+	if final == nil || final.State != "STOPPED" {
+		t.Fatalf("final status = %+v", final)
+	}
+	for _, snapshot := range final.Processes {
+		if snapshot.PID > 0 || snapshot.Generation != 0 {
+			t.Errorf("a managed process was started although RPC is unavailable: %+v", snapshot)
+		}
+	}
+	if !strings.Contains(logged.String(), "启动本机 RPC 服务失败") {
+		t.Errorf("the reason was not logged:\n%s", logged.String())
+	}
+	// 占用者不受影响。
+	if response, err := callRPC(t, dir, localrpc.Request{Method: "ping"}); err != nil || response.Error != "occupant" {
+		t.Errorf("occupant = %+v, %v", response, err)
+	}
 }

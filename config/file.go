@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"math"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -485,7 +486,7 @@ func (l *ConfigLoader) buildSpec(item processFile, baseDir string) (ProcessSpec,
 
 // resolveCommandPath 解析启动/关闭命令：
 //   - Windows 上将命令中的 "/" 替换为 "\"
-//   - 若命令文件在工作目录下存在，则返回其绝对路径
+//   - 若命令文件在工作目录下存在，则返回其绝对路径；Windows 上可以省略扩展名
 func resolveCommandPath(command, workDir string) string {
 	if command == "" {
 		return command
@@ -498,6 +499,17 @@ func resolveCommandPath(command, workDir string) string {
 		return parsed
 	}
 	full := filepath.Join(workDir, parsed)
+	if runtime.GOOS == "windows" {
+		// 省略扩展名的命令（app 指 app.exe，run 指 run.cmd）按 PATHEXT 补全。os/exec 只在 PATH 中查找不带路径的命令名，
+		// 不看子进程的工作目录：不在这里补全，工作目录中的程序就只有写出扩展名才能启动，
+		// 而可见控制台模式（由 start 查找）和其他系统上同样的写法都能启动。
+		// 同名的无扩展名文件（如随产品一起发布的 Unix 脚本）在 Windows 上无法执行，因此补全优先。
+		if resolved, err := exec.LookPath(full); err == nil {
+			if abs, err := filepath.Abs(resolved); err == nil {
+				return abs
+			}
+		}
+	}
 	if st, err := os.Stat(full); err == nil && !st.IsDir() {
 		if abs, err := filepath.Abs(full); err == nil {
 			return abs

@@ -68,6 +68,10 @@ func RunProcessOperation(dir, action, name string) int {
 	}
 	spec := processActions[action]
 	response, err := rpcCall(dir, action, name, spec.timeout)
+	if rpcDenied(err) {
+		fmt.Fprintln(os.Stderr, "错误："+rpcDeniedMessage)
+		return ExitError
+	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "错误：进程控制器未运行或 RPC 不可用:", err)
 		return ExitError

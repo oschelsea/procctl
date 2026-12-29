@@ -98,6 +98,8 @@ processes:
 
 完整示例见 [processes.yml](./processes.yml)。配置会严格拒绝未知字段，避免拼写错误被静默忽略。
 
+`exec.command` 与 `shutdown.command` 的查找规则：绝对路径原样使用；否则先看进程的工作目录（`exec.workingDirectory`）下有没有这个文件，有就使用它，没有再交给操作系统按 `PATH` 查找。Windows 上可以省略扩展名：`command: server` 指工作目录下的 `server.exe`，`command: run` 指 `run.cmd`，按 `PATHEXT` 的顺序补全，是否使用可见控制台都一样；工作目录下同时有补全后的文件和同名的无扩展名文件（例如随产品一起发布的 Unix 脚本）时使用前者。因此工作目录下若有与系统命令同名的程序（如 `java.cmd`），配置里的 `command: java` 指的是它，而不是 `PATH` 上的那个。
+
 `priority` 只是同一依赖层级内的排序键：数值小的排在前面，影响的是启动日志和编排结果的顺序。同一层级的进程并行启动，`priority` 不保证先后，更不会等前一个就绪；需要“A 就绪后再启动 B”时必须用 `dependencies` 声明。
 
 健康检查的时间参数：
@@ -216,6 +218,10 @@ min(maxDelay, initialDelay × multiplier^(n-1))
 
 - Linux/Unix：数据目录下权限为 `0600` 的 Unix socket。
 - Windows：仅 SYSTEM、Administrators 和当前所有者可访问的 named pipe。管道名可由数据目录推算，控制器未运行时本机其他用户可能抢先创建同名管道，因此命令行会先核对管道的所有者：必须是 SYSTEM、Administrators、当前用户或数据目录的所有者，否则拒绝连接。
+
+RPC 端点只对控制器的运行身份（以及管理员/root）开放。控制器以其他用户或更高权限运行时——最常见的是登记为系统服务后由服务管理器启动——普通用户执行 `status`、`stop`、`reload`、`ctl` 等命令会得到“没有权限连接控制器的本机 RPC”的提示并以退出码 `1` 结束：这种情况不按“控制器未运行”或“失去响应”处理，`stop --force` 不会去终止它或清理受管进程，`start` 也不会再拉起一个。请以同一用户、管理员或 root 身份执行命令。
+
+处理某条 RPC 命令时控制器内部出错（panic）不会让控制器退出：该命令收到“控制器内部错误”的应答，堆栈写入控制器日志，其余命令和受管进程不受影响。
 
 前台交互模式（不带参数）不启动 RPC 服务，交互命令直接在进程内执行。CLI 的 `start`、`stop`、`restart`、`reload`、`status`、`ctl` 以 RPC 为权威通道。每个连接只承载一个 JSON 请求/响应；`status.json` 仅作为外部监控和 RPC 不可用时的最后快照，不再承担控制职责。
 

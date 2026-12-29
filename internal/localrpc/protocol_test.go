@@ -1,6 +1,7 @@
 package localrpc
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -250,5 +251,34 @@ func TestCloseDropsIdleConnections(t *testing.T) {
 	}
 	if elapsed := time.Since(started); elapsed > requestReadTimeout/2 {
 		t.Errorf("close took %s", elapsed)
+	}
+}
+
+// 对端不是同一协议版本的控制器（升级后新旧版本并存）时，客户端要明确报告，而不是按自己的理解解读响应。
+func TestCallRejectsResponseOfAnotherProtocolVersion(t *testing.T) {
+	dir := t.TempDir()
+	listener, cleanup, err := listen(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(cleanup)
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			// 读完请求再应答，响应的版本号比协议版本高一。
+			_, _ = bufio.NewReader(conn).ReadBytes('\n')
+			_ = json.NewEncoder(conn).Encode(Response{Version: ProtocolVersion + 1, OK: true})
+			_ = conn.Close()
+		}
+	}()
+	response, err := Call(testContext(t, 5*time.Second), dir, Request{Method: "status"})
+	if err == nil || !strings.Contains(err.Error(), "不支持的 RPC 响应版本: 2") {
+		t.Fatalf("response = %+v, err = %v", response, err)
+	}
+	if response.OK {
+		t.Errorf("版本不符的响应不得被采信: %+v", response)
 	}
 }

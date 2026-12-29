@@ -174,3 +174,35 @@ func TestProcessOperationReportsControllerErrors(t *testing.T) {
 		requireOutput(t, strings.Join(args[:], " "), code, ExitError, stderr, "内部错误")
 	}
 }
+
+// 控制器正在关闭却迟迟不退出：不带 --force 的 stop 等到时限后如实报告并提示 --force，既不终止它，也不清理受管进程。
+func TestStopReportsTimeoutWhenStoppingControllerDoesNotExit(t *testing.T) {
+	stubServiceRegistration(t, service.Registration{}, false)
+	previous := stopWaitTimeout
+	stopWaitTimeout = 700 * time.Millisecond
+	defer func() { stopWaitTimeout = previous }()
+	cleaned := stubCleanup(t)
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	configFile := writeTestConfig(t, "version: 2\nprocesses:\n  - name: a\n    exec: {command: dummy}\n")
+	holdInstanceLock(t, dir)
+	pid := startHelper(t, self).Process.Pid
+	writeStatus(t, dir, app.ControllerStatus{ControllerPid: pid, State: "STOPPING", ConfigFile: configFile, UpdatedAt: time.Now()})
+
+	var code int
+	started := time.Now()
+	stdout, stderr := captureOutput(t, func() { code = RunStopOperation(configFile, true, dir, false) })
+	requireOutput(t, "stop", code, ExitError, stdout+stderr, "正在关闭，等待它退出", "等待控制器退出超时", "--force")
+	if elapsed := time.Since(started); elapsed < stopWaitTimeout {
+		t.Errorf("stop gave up after %s, before the %s limit", elapsed, stopWaitTimeout)
+	}
+	if !model.IsPidAlive(pid) {
+		t.Error("the controller was terminated without --force")
+	}
+	if *cleaned {
+		t.Error("managed processes were cleaned up although the controller is still running")
+	}
+}

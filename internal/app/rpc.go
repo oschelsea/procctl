@@ -3,7 +3,9 @@ package app
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"os"
+	"runtime/debug"
 	"time"
 
 	"procctl/internal/localrpc"
@@ -61,7 +63,23 @@ func (rt *ControllerRuntime) RequestShutdown(reason string) {
 	}
 }
 
-func (rt *ControllerRuntime) handleRPC(ctx context.Context, request localrpc.Request) localrpc.Response {
+// handleRPC 处理一个本机 RPC 请求。
+//
+// 请求在 RPC 服务各自的协程中处理，那里的 panic 没有人接住就会让整个控制器直接崩溃：
+// 不经过关闭流程，全部受管进程从此无人看管。一条出错的命令不值得这个代价，因此在这里接住，
+// 记录堆栈并把错误回给调用方，控制器与受管进程照常运行。操作门等资源由各操作自己的 defer 释放。
+func (rt *ControllerRuntime) handleRPC(ctx context.Context, request localrpc.Request) (response localrpc.Response) {
+	defer func() {
+		if r := recover(); r != nil {
+			slog.Error("处理本机 RPC 请求时发生 panic，控制器继续运行",
+				"method", request.Method,
+				"name", request.Name,
+				"panic", r,
+				"stack", string(debug.Stack()),
+			)
+			response = localrpc.ErrorResponse(fmt.Errorf("控制器内部错误（详见控制器日志）: %v", r))
+		}
+	}()
 	switch request.Method {
 	case "ping":
 		return localrpc.Response{OK: true}

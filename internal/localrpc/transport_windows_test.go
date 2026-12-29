@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"os"
 	"os/exec"
@@ -360,5 +361,43 @@ func TestPipePathFollowsJunctions(t *testing.T) {
 	}
 	if response, err := Call(testContext(t, 5*time.Second), link, Request{Method: "ping"}); err != nil || !response.OK {
 		t.Errorf("through a junction: %+v, %v", response, err)
+	}
+}
+
+// 控制器以其他身份运行（例如登记为系统服务后以 LocalSystem 运行）时，普通用户打不开它的管道。
+// 客户端必须把这种失败报告为“权限不足”（errors.Is(err, fs.ErrPermission)）：
+// 上层据此区分“控制器未运行”与“控制器在运行但无权连接”，两者的处置完全不同。
+func TestDialReportsPermissionDeniedForInaccessiblePipe(t *testing.T) {
+	if user, err := windows.GetCurrentProcessToken().GetTokenUser(); err == nil && user.User.Sid.IsWellKnown(windows.WinLocalSystemSid) {
+		t.Skip("以 LocalSystem 运行时无法构造一个自己打不开的管道")
+	}
+	dir := t.TempDir()
+	name, err := pipePath(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 只允许 LocalSystem 访问：与服务模式下非管理员用户面对的访问控制等价。
+	sd, err := windows.SecurityDescriptorFromString("D:P(A;;GA;;;SY)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sa := &windows.SecurityAttributes{Length: uint32(unsafe.Sizeof(windows.SecurityAttributes{})), SecurityDescriptor: sd}
+	handle, err := createNamedPipeInstance(name, sa, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(handle)
+
+	started := time.Now()
+	response, err := Call(testContext(t, 5*time.Second), dir, Request{Method: "ping"})
+	if err == nil {
+		t.Fatalf("连接了无权访问的管道: %+v", response)
+	}
+	if !errors.Is(err, fs.ErrPermission) {
+		t.Fatalf("err = %v（%T），应可识别为 fs.ErrPermission", err, err)
+	}
+	// 权限不足不会自行恢复，不应重试到调用方的超时。
+	if elapsed := time.Since(started); elapsed > 2*time.Second {
+		t.Errorf("用了 %s 才报告权限不足", elapsed)
 	}
 }

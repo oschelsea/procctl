@@ -2,7 +2,9 @@ package control
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -28,9 +30,6 @@ var (
 	// lockSettleTimeout 实例锁被占用、却还看不出占用者是谁时的等待时限。通常很快就有结果：
 	// 可能是刚开始启动、尚未提供 RPC 的控制器，可能是正要退出的控制器，也可能是另一条命令正在离线清理。
 	lockSettleTimeout = 10 * time.Second
-)
-
-const (
 	// stopWaitTimeout 等待控制器退出的时限。必须大于控制器自身的优雅关闭预算，
 	// 否则关闭仍在正常进行时 stop 就会报超时；余量覆盖取消启动编排、停止 RPC 等收尾耗时。
 	stopWaitTimeout = app.ShutdownBudget + time.Minute
@@ -55,10 +54,30 @@ func printProcessLine(snapshot process.ProcessSnapshot) {
 	fmt.Println()
 }
 
-func rpcCall(dir, method, name string, timeout time.Duration) (localrpc.Response, error) {
+// rpcCall 向运行中的控制器发出一次本机 RPC 请求；测试中可替换。
+var rpcCall = func(dir, method, name string, timeout time.Duration) (localrpc.Response, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	return localrpc.Call(ctx, dir, localrpc.Request{Method: method, Name: name})
+}
+
+// rpcDeniedMessage 是本机 RPC 因权限不足而无法连接时给出的说明。
+//
+// 端点只允许控制器的运行身份（以及 Windows 上的 SYSTEM、Administrators）访问。产品登记为系统服务后，
+// 从没有提升权限的终端执行命令就会被拒绝。这不是“控制器未运行”，更不是“失去响应”：
+// 按那两种情况处理，只会建议用户去清理或强制终止一个运行正常的控制器。
+//
+// 措辞不断言它一定在运行：Unix 上控制器崩溃后留下的套接字文件同样会拒绝其他用户，从这里分辨不出来。
+const rpcDeniedMessage = "当前用户没有权限连接控制器的本机 RPC，无法查询或操作它：控制器由其他用户或以更高的权限运行" +
+	"（例如登记为系统服务后由服务管理器启动）。请以同一用户、管理员或 root 身份执行本命令"
+
+// rpcDenied 判断 RPC 调用的错误是否表示权限不足。
+func rpcDenied(err error) bool { return errors.Is(err, fs.ErrPermission) }
+
+// controllerDenied 探测数据目录中是否有一个因权限不足而无法连接的控制器。
+func controllerDenied(dir string) bool {
+	_, err := rpcCall(dir, "ping", "", 2*time.Second)
+	return rpcDenied(err)
 }
 
 // lookupServiceRegistration 查询当前产品目录是否已登记为开机自启服务；测试中可替换。
@@ -153,9 +172,14 @@ func validateConfigFile(configFile string) error {
 }
 
 func RunStartOperation(configFile, dir string) int {
-	if status := runningControllerStatus(dir); status != nil {
+	status, err := queryControllerStatus(dir)
+	if status != nil {
 		fmt.Println("控制器已在运行")
 		return reportStartOutcome(status)
+	}
+	if rpcDenied(err) {
+		fmt.Fprintln(os.Stderr, "错误："+rpcDeniedMessage)
+		return ExitError
 	}
 	if message, managed := serviceManagedMessage("start"); managed {
 		fmt.Fprintln(os.Stderr, message)
@@ -342,11 +366,20 @@ func logStartProcessState(snapshot process.ProcessSnapshot) {
 
 // runningControllerStatus 查询运行中控制器的状态；控制器未运行或 RPC 不可用时返回 nil。
 func runningControllerStatus(dir string) *localrpc.StatusPayload {
+	status, _ := queryControllerStatus(dir)
+	return status
+}
+
+// queryControllerStatus 与 runningControllerStatus 相同，另返回查询失败的原因，供调用方区分权限不足（见 rpcDenied）。
+func queryControllerStatus(dir string) (*localrpc.StatusPayload, error) {
 	response, err := rpcCall(dir, "status", "", 2*time.Second)
-	if err != nil || !response.OK {
-		return nil
+	if err != nil {
+		return nil, err
 	}
-	return response.Status
+	if !response.OK || response.Status == nil {
+		return nil, fmt.Errorf("状态查询失败: %s", response.Error)
+	}
+	return response.Status, nil
 }
 
 // instanceLocked 判断实例锁是否被占用，即本数据目录是否有控制器（或离线清理）正在运行。
@@ -465,6 +498,11 @@ func RunStopOperation(configFile string, configExplicit bool, dir string, force 
 
 func stopController(configFile string, configExplicit bool, dir string, force bool) int {
 	status, responsive, locked := locateController(dir)
+	// 连不上不一定是没有运行或失去响应：没有权限时两者都不是，清理和强制终止也都做不了。
+	if (!locked || !responsive) && controllerDenied(dir) {
+		fmt.Fprintln(os.Stderr, "错误："+rpcDeniedMessage)
+		return ExitError
+	}
 	if !locked {
 		fmt.Println("控制器未运行，清理可能残留的进程...")
 		cleanupConfig, recorded := offlineCleanupConfig(configFile, configExplicit, dir)
@@ -576,6 +614,10 @@ func killController(status *localrpc.StatusPayload, configFile string, configExp
 
 func RunStatusOperation(dir string) int {
 	response, err := rpcCall(dir, "status", "", 3*time.Second)
+	if rpcDenied(err) {
+		fmt.Fprintln(os.Stderr, "错误："+rpcDeniedMessage)
+		return 1
+	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "进程控制器未运行或 RPC 不可用:", err)
 		if legacy := app.ReadControllerStatus(dir); legacy != nil {
@@ -631,7 +673,12 @@ func runCleanupLocked(configFile, dir string) int {
 	defer cancel()
 	locked, err := lock.TryLockContext(ctx, 100*time.Millisecond)
 	if err != nil || !locked {
-		fmt.Fprintln(os.Stderr, "错误：控制器仍在运行或无法获取实例锁")
+		// 等到超时说明锁一直被占用；其他错误（如无权打开锁文件）要把原因说出来。
+		if err != nil && !errors.Is(err, context.DeadlineExceeded) {
+			fmt.Fprintln(os.Stderr, "错误：无法获取实例锁:", err)
+		} else {
+			fmt.Fprintln(os.Stderr, "错误：控制器仍在运行或无法获取实例锁")
+		}
 		return 1
 	}
 	defer func() { _ = lock.Unlock() }()

@@ -319,3 +319,32 @@ func TestLaunchesBatch(t *testing.T) {
 		}
 	}
 }
+
+// 可见控制台模式下外层 cmd 的输出不重定向：真实进程在自己的窗口里输出，
+// 配置的输出文件既不创建也不占用（加载配置时已对这种写法给出 WARN）。隐藏窗口模式下同一份配置照常生效。
+func TestVisibleConsoleLeavesOutputFilesAlone(t *testing.T) {
+	dir := t.TempDir()
+	output := config.OutputSpec{
+		Redirect: true, StdoutFile: filepath.Join(dir, "logs", "out.log"), StderrFile: filepath.Join(dir, "logs", "err.log"),
+	}
+	visible := exec.Command("cmd")
+	visible.Stdout, visible.Stderr = os.Stdout, os.Stderr
+	if closers := configureSpecOutput(visible, output, true); len(closers) != 0 || visible.Stdout != nil || visible.Stderr != nil {
+		t.Fatalf("visible console: closers = %d, stdout = %v, stderr = %v", len(closers), visible.Stdout, visible.Stderr)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "logs")); !os.IsNotExist(err) {
+		t.Fatalf("output directory was created for a visible console process: %v", err)
+	}
+
+	hidden := exec.Command("cmd")
+	closers := configureSpecOutput(hidden, output, false)
+	defer closeClosers(closers)
+	if len(closers) != 2 || hidden.Stdout == nil || hidden.Stderr == nil {
+		t.Fatalf("hidden window: closers = %d, stdout = %v, stderr = %v", len(closers), hidden.Stdout, hidden.Stderr)
+	}
+	for _, name := range []string{"out.log", "err.log"} {
+		if _, err := os.Stat(filepath.Join(dir, "logs", name)); err != nil {
+			t.Errorf("%s was not opened: %v", name, err)
+		}
+	}
+}
