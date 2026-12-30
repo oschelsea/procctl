@@ -144,6 +144,8 @@ func waitManagedPid(t *testing.T, dir string) int {
 
 // 服务进程起不来时必须以非零码退出，让服务管理器执行恢复策略；失败后不留下锁与受管进程。
 func TestRunServiceFailures(t *testing.T) {
+	ignored := filepath.Join(t.TempDir(), "DATA_DIR")
+	t.Setenv("DATA_DIR", ignored) // 服务固定使用产品目录下的 data
 	broken := filepath.Join(t.TempDir(), "broken.yml")
 	if err := os.WriteFile(broken, []byte("version: 1\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -152,8 +154,15 @@ func TestRunServiceFailures(t *testing.T) {
 	if err := os.WriteFile(blocked, nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if code := RunService(broken, t.TempDir()); code != 1 {
+	product := t.TempDir()
+	if code := RunService(broken, product); code != 1 {
 		t.Errorf("broken config: %d", code)
+	}
+	if _, err := os.Stat(filepath.Join(product, "data")); err != nil {
+		t.Errorf("data directory: %v", err)
+	}
+	if _, err := os.Stat(ignored); err == nil {
+		t.Error("DATA_DIR was used in service mode")
 	}
 	if code := RunService(broken, blocked); code != 1 {
 		t.Errorf("data directory cannot be created: %d", code)

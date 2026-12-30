@@ -137,7 +137,7 @@ type ProcessSupervisor struct {
 func NewProcessSupervisor(spec config.ProcessSpec, runner ProcessRunner, prober HealthProber, registry *PidRegistry) *ProcessSupervisor {
 	spec = spec.Clone()
 	if runner == nil {
-		runner = NewOSProcessRunner()
+		runner = &OSProcessRunner{registry: registry}
 	}
 	if prober == nil {
 		prober = NewNetworkHealthProber()
@@ -1018,7 +1018,7 @@ func (s *ProcessSupervisor) requestLeftoverShutdown(ctx context.Context, leftove
 	}
 	gracefulDeadline := time.Now().Add(timeout)
 	commandCtx, cancel := context.WithTimeout(ctx, timeout)
-	requested := runShutdownCommand(commandCtx, s.spec)
+	requested := runShutdownCommand(commandCtx, s.spec, s.registry)
 	cancel()
 	if !requested {
 		// 关闭请求没有发出，继续等只会白等：把剩余的优雅时长留给终止信号之后。

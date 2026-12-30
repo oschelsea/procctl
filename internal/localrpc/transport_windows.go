@@ -281,6 +281,7 @@ func dial(ctx context.Context, dataDir string) (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
+	// 管道不存在不等于控制器没有运行：前台交互模式不提供 RPC，关闭中的控制器已经停止服务。错误信息因此只说管道。
 	var absentSince time.Time
 	for {
 		handle, err := windows.CreateFile(
@@ -309,7 +310,7 @@ func dial(ctx context.Context, dataDir string) (net.Conn, error) {
 			if absentSince.IsZero() {
 				absentSince = time.Now()
 			} else if time.Since(absentSince) >= pipeAbsentGrace {
-				return nil, fmt.Errorf("本机 RPC 管道不存在（控制器未运行）: %w", err)
+				return nil, fmt.Errorf("本机 RPC 管道不存在: %w", err)
 			}
 		default:
 			return nil, err

@@ -133,7 +133,7 @@ func TestCancelledShutdownCommandCountsAsDelivered(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	time.AfterFunc(300*time.Millisecond, cancel)
 	started := time.Now()
-	if !runShutdownCommand(ctx, spec) {
+	if !runShutdownCommand(ctx, spec, nil) {
 		t.Error("cancelled command reported as not delivered")
 	}
 	if elapsed := time.Since(started); elapsed > 5*time.Second {

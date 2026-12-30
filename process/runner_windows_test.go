@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -238,7 +239,7 @@ func TestBatchArgumentsAreNotInterpretedByCmd(t *testing.T) {
 					t.Errorf("start %s: exit = %+v", command, exit)
 				}
 				check("start " + command)
-				if !runShutdownCommand(testCtx(t, 20*time.Second), spec) {
+				if !runShutdownCommand(testCtx(t, 20*time.Second), spec, nil) {
 					t.Errorf("shutdown %s: the command did not run", command)
 				}
 				check("shutdown " + command)
@@ -253,6 +254,70 @@ func TestBatchArgumentsAreNotInterpretedByCmd(t *testing.T) {
 				t.Error("an argument was executed as a command")
 			}
 		})
+	}
+}
+
+// 批处理由外层的 cmd 执行：脚本自己的输出和它调用的程序的输出都要写进配置的文件。
+func TestBatchOutputRedirection(t *testing.T) {
+	spec, _ := ioSpec(t, "dump")
+	dir := spec.Exec.WorkingDir
+	writeForwarder(t, filepath.Join(dir, "program.cmd"))
+	requireNoError(t, os.WriteFile(filepath.Join(dir, "run.cmd"), []byte("@echo off\r\necho script\r\necho problem>&2\r\ncall \"%~dp0program.cmd\"\r\n"), 0o644))
+	spec.Exec.Command, spec.Exec.Args = filepath.Join(dir, "run.cmd"), nil
+	spec.Output = config.OutputSpec{Redirect: true, StdoutFile: filepath.Join(dir, "out.log"), StderrFile: filepath.Join(dir, "err.log")}
+	if exit := runToExit(t, spec); exit.Code != 0 {
+		t.Fatalf("exit = %+v", exit)
+	}
+	for path, want := range map[string]string{spec.Output.StdoutFile: "script\nstdout line\n", spec.Output.StderrFile: "problem\nstderr line\n"} {
+		if got := fileText(t, path); got != want {
+			t.Errorf("%s = %q, want %q", filepath.Base(path), got, want)
+		}
+	}
+}
+
+// cmd /c start /wait 自己总是返回 0。控制器必须得到程序真正的退出码，否则 on-failure（默认策略）看不到任何崩溃。
+func TestVisibleConsoleReportsExitCodeOfProgram(t *testing.T) {
+	t.Setenv("ERRORLEVEL", "77") // 同名环境变量会盖住 %ERRORLEVEL%，不能影响结果
+	const accessViolation = 0xC0000005
+	for _, want := range []int{0, 1, 7, accessViolation} {
+		args := []string{"a&b", `C:\dir\`}
+		spec, report := ioSpec(t, "dump", args...)
+		spec.Exec.Environment["GO_IO_EXIT"] = strconv.Itoa(want)
+		got := 0
+		var exit *exec.ExitError
+		if err := runVisibleConsole(t, spec); errors.As(err, &exit) {
+			got = exit.ExitCode()
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		if got != want {
+			t.Errorf("exit code = %#x, want %#x", got, want)
+		}
+		if got := readReport(t, report).Args; !slices.Equal(got, args) {
+			t.Errorf("args = %q, want %q", got, args)
+		}
+	}
+}
+
+// start 找不到命令时会弹出对话框并一直等待，控制器会以为进程正在运行。与隐藏窗口模式一样，应当直接报告启动失败。
+func TestVisibleConsoleRejectsMissingCommand(t *testing.T) {
+	dir := t.TempDir()
+	requireNoError(t, os.WriteFile(filepath.Join(dir, "local.exe"), nil, 0o644))
+	spec := fakeSpec("web")
+	for _, command := range []string{"no-such-program", "no-such-program.exe", `C:\no\such\program.exe`, `.\missing`, "missing.cmd", dir} {
+		spec.Exec = config.ExecSpec{Command: command, WorkingDir: dir, VisibleConsole: true}
+		if handle, err := NewOSProcessRunner().Start(spec, 1); err == nil {
+			forceKillTree(handle.PID)
+			t.Errorf("%s: started", command)
+		}
+	}
+	for command, want := range map[string]string{
+		"local": "local.exe", `.\local`: "local.exe", filepath.Join(dir, "local.exe"): "local.exe", "cmd": "cmd.exe", " cmd.exe ": "cmd.exe",
+	} {
+		spec.Exec.Command = command
+		if got, err := findVisibleCommand(spec); err != nil || !strings.EqualFold(filepath.Base(got), want) {
+			t.Errorf("findVisibleCommand(%q) = %q, %v", command, got, err)
+		}
 	}
 }
 

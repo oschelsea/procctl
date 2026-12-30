@@ -74,6 +74,41 @@ const rpcDeniedMessage = "当前用户没有权限连接控制器的本机 RPC�
 // rpcDenied 判断 RPC 调用的错误是否表示权限不足。
 func rpcDenied(err error) bool { return errors.Is(err, fs.ErrPermission) }
 
+// unavailableMessage 说明为什么得不到控制器的应答；err 是 RPC 失败的原因。
+//
+// 得不到应答有几种截然不同的情形，处置也不同：没有权限；没有运行（可以 start）；正在启动或关闭（稍等）；
+// 在运行却不应答（前台交互模式，或失去响应）。一律说成“未运行”，会让人再去启动一个控制器。
+func unavailableMessage(dir string, err error) string {
+	if rpcDenied(err) {
+		return rpcDeniedMessage
+	}
+	reason := ""
+	// 没有监听者就是下面要说明的情形本身；其他原因（例如管道由另一个用户创建）必须原样说出来。
+	if err != nil && !localrpc.NotListening(err) {
+		reason = fmt.Sprintf("（%v）", err)
+	}
+	locked, lockErr := probeInstanceLock(dir)
+	if lockErr != nil {
+		return fmt.Sprintf("无法判断进程控制器是否在运行，打不开实例锁: %v；请以启动它的用户、管理员或 root 身份执行本命令%s", lockErr, reason)
+	}
+	if !locked {
+		return "进程控制器未运行，可用 start 启动" + reason
+	}
+	recorded := unresponsiveControllerStatus(dir)
+	if recorded == nil {
+		return "实例锁被占用，但还没有控制器应答：它可能刚开始启动，或另一条 procctl 命令正在清理遗留进程，请稍后重试" + reason
+	}
+	switch recorded.State {
+	case "STARTING":
+		return fmt.Sprintf("控制器（PID %d）正在启动，尚未应答本机 RPC，请稍后重试%s", recorded.ControllerPID, reason)
+	case "STOPPING":
+		return fmt.Sprintf("控制器（PID %d）正在关闭，不再接受请求%s", recorded.ControllerPID, reason)
+	default:
+		return fmt.Sprintf("控制器（PID %d）正在运行，但没有响应本机 RPC：前台交互模式不提供 RPC，请在它的终端中操作；"+
+			"若不是交互模式，说明它已失去响应，可用 stop --force 强制终止%s", recorded.ControllerPID, reason)
+	}
+}
+
 // controllerDenied 探测数据目录中是否有一个因权限不足而无法连接的控制器。
 func controllerDenied(dir string) bool {
 	_, err := rpcCall(dir, "ping", "", 2*time.Second)
@@ -185,8 +220,13 @@ func RunStartOperation(configFile, dir string) int {
 		fmt.Fprintln(os.Stderr, message)
 		return ExitError
 	}
-	if status := unresponsiveControllerStatus(dir); status != nil && status.State == "STOPPING" && instanceLocked(dir) {
-		fmt.Fprintf(os.Stderr, "错误：控制器（PID %d）正在关闭，请等它退出后再启动\n", status.ControllerPID)
+	// 实例锁被占用时再拉起一个控制器只会立即退出。正在启动的除外：等它就绪即可，见下面的循环。
+	if status := unresponsiveControllerStatus(dir); status != nil && status.State != "STARTING" && instanceLocked(dir) {
+		if status.State == "STOPPING" {
+			fmt.Fprintf(os.Stderr, "错误：控制器（PID %d）正在关闭，请等它退出后再启动\n", status.ControllerPID)
+		} else {
+			fmt.Fprintln(os.Stderr, "错误：未启动新的控制器："+unavailableMessage(dir, err))
+		}
 		return ExitError
 	}
 	if err := validateConfigFile(configFile); err != nil {
@@ -234,6 +274,11 @@ func RunStartOperation(configFile, dir string) int {
 		// 自己拉起的控制器没能取得实例锁，可能是另一条 start（或服务管理器）抢先启动了一个：
 		// 产品正在启动，等它就绪，而不是报告失败。
 		if !exitedAt.IsZero() && !anotherControllerStarting(dir, exitedAt) {
+			// 刚才还在启动的那个控制器不提供 RPC（前台交互模式）：原因是它占着实例锁，日志里看不出来。
+			if unresponsiveControllerStatus(dir) != nil && instanceLocked(dir) {
+				fmt.Fprintln(os.Stderr, "错误：未能启动新的控制器："+unavailableMessage(dir, nil))
+				return ExitError
+			}
 			fmt.Fprintln(os.Stderr, controllerExitedMessage(exitErr))
 			return ExitError
 		}
@@ -382,14 +427,27 @@ func queryControllerStatus(dir string) (*localrpc.StatusPayload, error) {
 	return response.Status, nil
 }
 
-// instanceLocked 判断实例锁是否被占用，即本数据目录是否有控制器（或离线清理）正在运行。
+// instanceLocked 判断实例锁是否被占用，即本数据目录是否有控制器（或离线清理）正在运行。无法确认时返回 false。
 func instanceLocked(dir string) bool {
-	lock := flock.New(filepath.Join(dir, app.LockFileName))
-	locked, err := lock.TryLock()
-	if locked {
+	locked, err := probeInstanceLock(dir)
+	return err == nil && locked
+}
+
+// probeInstanceLock 与 instanceLocked 相同，另返回无法确认的原因。
+// 以只读方式打开锁文件：没有数据目录写权限的用户同样能看出控制器在运行；锁文件不存在时不创建它，此时没有控制器在运行。
+func probeInstanceLock(dir string) (bool, error) {
+	lock := flock.New(filepath.Join(dir, app.LockFileName), flock.SetFlag(os.O_RDONLY))
+	acquired, err := lock.TryLock()
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if acquired {
 		_ = lock.Unlock()
 	}
-	return err == nil && !locked
+	return !acquired, nil
 }
 
 // unresponsiveControllerStatus 在控制器持有实例锁却不应答 RPC 时（正在关闭、失去响应，或是不提供 RPC 的前台交互模式），
@@ -399,13 +457,9 @@ func unresponsiveControllerStatus(dir string) *localrpc.StatusPayload {
 	if recorded == nil || recorded.ControllerPid <= 0 || recorded.State == "STOPPED" {
 		return nil
 	}
-	proc, err := gopsprocess.NewProcess(int32(recorded.ControllerPid))
-	if err != nil {
-		return nil
-	}
 	// 写下这份状态的进程必然早于它创建；晚于它创建的，是 PID 被复用后的另一个进程。
-	createTime, err := proc.CreateTime()
-	if err != nil || createTime > recorded.UpdatedAt.Add(2*time.Second).UnixMilli() {
+	createTime := process.CreateTimeMillis(recorded.ControllerPid)
+	if createTime == 0 || createTime > recorded.UpdatedAt.Add(2*time.Second).UnixMilli() {
 		return nil
 	}
 	return &localrpc.StatusPayload{ControllerPID: recorded.ControllerPid, State: recorded.State, ConfigFile: recorded.ConfigFile}
@@ -460,8 +514,12 @@ func sameFilePath(a, b string) bool {
 // responsive 表示它应答本机 RPC；否则 status 来自状态文件（见 unresponsiveControllerStatus），无法确认时为 nil。
 func locateController(dir string) (status *localrpc.StatusPayload, responsive, locked bool) {
 	for deadline := time.Now().Add(lockSettleTimeout); ; time.Sleep(200 * time.Millisecond) {
-		if status = runningControllerStatus(dir); status != nil {
+		var err error
+		if status, err = queryControllerStatus(dir); status != nil {
 			return status, true, true
+		}
+		if rpcDenied(err) {
+			return nil, false, instanceLocked(dir) // 再等也不会有权限，由调用方说明
 		}
 		if !instanceLocked(dir) {
 			return nil, false, false
@@ -587,8 +645,9 @@ func finishStop(status *localrpc.StatusPayload, configFile string, configExplici
 func killController(status *localrpc.StatusPayload, configFile string, configExplicit bool, dir string) int {
 	pid := status.ControllerPID
 	cleanupConfig, fromController := effectiveConfigFile(configFile, configExplicit, status)
-	if !sameExecutable(pid) {
-		fmt.Fprintln(os.Stderr, "错误：控制器 PID 身份校验失败，拒绝强制终止")
+	// 读不到可执行文件也可能是它刚刚退出（例如同时执行的另一条 stop --force 先终止了它），那就直接清理。
+	if !sameExecutable(pid) && model.IsPidAlive(pid) {
+		fmt.Fprintln(os.Stderr, "错误：控制器 PID 身份校验失败（该进程不是本程序，或当前用户无权查看它），拒绝强制终止")
 		return 1
 	}
 	// 控制器死后受管进程全靠这份配置清理：配置有误时先终止它，只会留下一批无人看管的进程。
@@ -614,12 +673,11 @@ func killController(status *localrpc.StatusPayload, configFile string, configExp
 
 func RunStatusOperation(dir string) int {
 	response, err := rpcCall(dir, "status", "", 3*time.Second)
-	if rpcDenied(err) {
-		fmt.Fprintln(os.Stderr, "错误："+rpcDeniedMessage)
-		return 1
-	}
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "进程控制器未运行或 RPC 不可用:", err)
+		fmt.Fprintln(os.Stderr, "错误："+unavailableMessage(dir, err))
+		if rpcDenied(err) {
+			return 1
+		}
 		if legacy := app.ReadControllerStatus(dir); legacy != nil {
 			fmt.Printf("最后监控快照: state=%s updatedAt=%s\n", legacy.State, legacy.UpdatedAt.Format(time.RFC3339))
 		}
@@ -641,11 +699,7 @@ func RunRestartOperation(configFile string, configExplicit bool, dir string, for
 		return 1
 	}
 	// 同样必须在停止之前确定：控制器退出后就无从得知它用的是哪份配置。
-	// 先看有没有锁文件：探测实例锁会创建它，没有控制器运行过时不应留下任何痕迹。
-	var status *localrpc.StatusPayload
-	if _, err := os.Stat(filepath.Join(dir, app.LockFileName)); err == nil {
-		status, _, _ = locateController(dir)
-	}
+	status, _, _ := locateController(dir)
 	effective, fromController := effectiveConfigFile(configFile, configExplicit, status)
 	if fromController {
 		fmt.Printf("未指定配置文件，沿用控制器当前使用的配置: %s\n", effective)
@@ -690,7 +744,7 @@ func runCleanupLocked(configFile, dir string) int {
 	registry := process.NewPidRegistry(filepath.Join(dir, app.PidRegistryFileName))
 	cleanupSpecs(registry, cfg.Specs)
 	if survivors := registry.Survivors(); len(survivors) > 0 {
-		fmt.Fprintf(os.Stderr, "错误：以下受管进程未能终止: %s\n", strings.Join(survivors, ", "))
+		fmt.Fprintf(os.Stderr, "错误：以下受管进程未能终止: %s\n若它们由其他用户或以更高的权限启动，请以同一用户、管理员或 root 身份再次执行本命令\n", strings.Join(survivors, ", "))
 		return ExitError
 	}
 	return ExitOK

@@ -29,6 +29,8 @@ type PidRecord struct {
 	// Leftovers 实例主进程已经退出、但它启动的子进程仍在运行时，登记这些子进程的身份。
 	// 此时 Pid 为 0。控制器在下次启动该进程之前终止它们；控制器自身先退出的，由下次启动清理处理。
 	Leftovers []ProcessIdentity `json:"leftovers,omitempty"`
+	// ShutdownCommand 表示登记的是该进程正在执行的 shutdown.command，而不是它的实例（见 RecordShutdownCommand）。
+	ShutdownCommand bool `json:"shutdownCommand,omitempty"`
 }
 
 // ProcessIdentity 以“PID + 操作系统创建时间”标识一个进程。
@@ -112,6 +114,43 @@ func (r *PidRegistry) RecordLeftovers(name string, members []treeMember) {
 	r.saveLocked()
 }
 
+// shutdownCommandKey 是 shutdown.command 的登记在注册表中的键。命令执行期间实例的登记可能更新或移除，两者各占一条。
+// 进程名不能包含控制字符，因此不会与另一个进程的登记重名。
+func shutdownCommandKey(name string) string { return name + "\tshutdown.command" }
+
+// RecordShutdownCommand 登记正在执行的 shutdown.command。
+//
+// 控制器在命令结束之前被强制终止时，命令会继续运行，并可能把关闭请求发给随后启动的新实例。
+// 登记之后，下一次清理能认出并先终止它（见 ProcessCleaner.terminateShutdownCommands）。
+func (r *PidRegistry) RecordShutdownCommand(name string, pid int) {
+	if r == nil {
+		return
+	}
+	createTime := processCreateTime(pid)
+	if createTime == 0 {
+		return // 已经结束
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.records[shutdownCommandKey(name)] = PidRecord{
+		Name: name, Pid: pid, StartedAt: time.Now(), CreateTime: createTime, ControllerInstance: r.instanceID, ShutdownCommand: true,
+	}
+	r.saveLocked()
+}
+
+// RemoveShutdownCommand 在 shutdown.command 结束后移除它的登记。
+func (r *PidRegistry) RemoveShutdownCommand(name string, pid int) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if rec, ok := r.records[shutdownCommandKey(name)]; ok && rec.Pid == pid {
+		delete(r.records, shutdownCommandKey(name))
+		r.saveLocked()
+	}
+}
+
 func newInstanceID() string {
 	var data [16]byte
 	if _, err := rand.Read(data[:]); err != nil {
@@ -183,8 +222,12 @@ func (r *PidRegistry) All() []PidRecord {
 func (r *PidRegistry) Survivors() []string {
 	var survivors []string
 	for _, rec := range r.All() {
+		label := rec.Name
+		if rec.ShutdownCommand {
+			label += " 的 shutdown.command"
+		}
 		for _, pid := range rec.alivePids() {
-			survivors = append(survivors, fmt.Sprintf("%s(PID %d)", rec.Name, pid))
+			survivors = append(survivors, fmt.Sprintf("%s(PID %d)", label, pid))
 		}
 	}
 	sort.Strings(survivors)

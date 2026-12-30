@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"fmt"
 	"os/exec"
+	"os/signal"
 	"strings"
 	"syscall"
 	"testing"
@@ -15,14 +16,20 @@ import (
 	"procctl/model"
 )
 
-// startForeground 以前台守护模式启动控制器，等编排完成后返回它和受管进程 web 的 PID。
-func startForeground(t *testing.T, p *e2eProduct, configure func(*exec.Cmd)) (*exec.Cmd, chan error, int) {
+// startForeground 在前台启动控制器，等编排完成后返回它和受管进程 web 的 PID。args 为空即交互模式，
+// 标准输入保持打开，Shell 一直等待输入。
+func startForeground(t *testing.T, p *e2eProduct, configure func(*exec.Cmd), args ...string) (*exec.Cmd, chan error, int) {
 	t.Helper()
-	cmd := exec.Command(p.exe, "--daemon")
+	cmd := exec.Command(p.exe, args...)
 	cmd.Dir = p.dir
 	if configure != nil {
 		configure(cmd)
 	}
+	input, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = input.Close() })
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -49,22 +56,29 @@ func waitForeground(t *testing.T, exited chan error) error {
 	}
 }
 
-// SIGTERM 触发优雅关闭并以 0 退出；关闭途中再次收到信号则立即强制退出。
+// 两种前台模式收到 SIGINT、SIGTERM、SIGHUP 都优雅关闭并以 0 退出；关闭途中再次收到信号则立即强制退出。
 func TestE2ESignals(t *testing.T) {
-	t.Run("graceful", func(t *testing.T) {
-		p := newE2EProduct(t)
-		p.write("processes.yml", p.helperConfig("web"))
-		cmd, exited, managed := startForeground(t, p, nil)
-		if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
-			t.Fatal(err)
+	for mode, args := range map[string][]string{"interactive": nil, "daemon": {"--daemon"}} {
+		for _, sig := range []syscall.Signal{syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP} {
+			t.Run(mode+"/"+sig.String(), func(t *testing.T) {
+				if signal.Ignored(sig) {
+					t.Skip("该信号已被忽略（例如测试由 nohup 启动），控制器会继承")
+				}
+				p := newE2EProduct(t)
+				p.write("processes.yml", p.helperConfig("web"))
+				cmd, exited, managed := startForeground(t, p, nil, args...)
+				if err := cmd.Process.Signal(sig); err != nil {
+					t.Fatal(err)
+				}
+				if err := waitForeground(t, exited); err != nil {
+					t.Errorf("exit = %v, want 0", err)
+				}
+				if status := p.status(); status.State != "STOPPED" || model.IsPidAlive(managed) {
+					t.Errorf("status = %+v, managed alive = %v", status, model.IsPidAlive(managed))
+				}
+			})
 		}
-		if err := waitForeground(t, exited); err != nil {
-			t.Errorf("exit = %v, want 0", err)
-		}
-		if status := p.status(); status.State != "STOPPED" || model.IsPidAlive(managed) {
-			t.Errorf("status = %+v, managed alive = %v", status, model.IsPidAlive(managed))
-		}
-	})
+	}
 	t.Run("forced", func(t *testing.T) {
 		p := newE2EProduct(t)
 		// 忽略 SIGTERM 的进程使优雅关闭持续到 shutdown.timeout。
@@ -76,7 +90,7 @@ processes:
     health: {type: disabled}
     shutdown: {timeout: 60s}
 `)
-		cmd, exited, managed := startForeground(t, p, nil)
+		cmd, exited, managed := startForeground(t, p, nil, "--daemon")
 		t.Cleanup(func() { _ = syscall.Kill(-managed, syscall.SIGKILL) })
 		if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
 			t.Fatal(err)
@@ -105,7 +119,7 @@ func TestE2ESurvivesBrokenPipe(t *testing.T) {
 			_, _ = bufio.NewReader(stderr).ReadString('\n')
 			_ = stderr.Close()
 		}()
-	})
+	}, "--daemon")
 	p.expect(0, []string{"ctl", "restart", "web"}) // 产生日志
 	select {
 	case err := <-exited:

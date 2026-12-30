@@ -67,7 +67,7 @@ func TestStopWaitsForOfflineCleanup(t *testing.T) {
 	requireOutput(t, "stop", code, ExitOK, stdout+stderr, "控制器未运行")
 }
 
-// 前台交互模式的控制器不提供 RPC：start 拉不起第二个，也不必等满时限。
+// 前台交互模式的控制器不提供 RPC：start 在拉起第二个之前就说明原因。
 func TestStartNextToUnresponsiveController(t *testing.T) {
 	p := newProduct(t)
 	p.write(t, "web")
@@ -81,8 +81,12 @@ func TestStartNextToUnresponsiveController(t *testing.T) {
 	started := time.Now()
 	var code int
 	stdout, stderr := captureOutput(t, func() { code = RunStartOperation(p.config, p.dir) })
-	requireOutput(t, "start", code, ExitError, stdout+stderr, "随即退出")
-	if elapsed := time.Since(started); elapsed > 20*time.Second {
+	requireOutput(t, "start", code, ExitError, stdout+stderr,
+		"未启动新的控制器", fmt.Sprintf("控制器（PID %d）正在运行", helper.Process.Pid), "前台交互模式")
+	if strings.Contains(stdout+stderr, "正在启动进程控制器") {
+		t.Errorf("start 仍拉起了一个控制器:\n%s", stdout+stderr)
+	}
+	if elapsed := time.Since(started); elapsed > 5*time.Second {
 		t.Errorf("start took %s", elapsed)
 	}
 }

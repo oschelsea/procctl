@@ -18,6 +18,9 @@ const ExitUsage = 2
 // 客户端时限必须大于控制器处理该请求的预算，否则控制器仍在正常处理时客户端就先报超时。
 const rpcClientGrace = 15 * time.Second
 
+// rpcProbeTimeout 确认控制器是否应答的时限。应答 ping 不涉及任何进程操作，正常的控制器立即返回。
+const rpcProbeTimeout = 5 * time.Second
+
 // processAction 描述一个 procctl ctl 子命令。
 type processAction struct {
 	label    string // 输出中使用的动作名
@@ -67,13 +70,14 @@ func RunProcessOperation(dir, action, name string) int {
 		return ExitUsage
 	}
 	spec := processActions[action]
-	response, err := rpcCall(dir, action, name, spec.timeout)
-	if rpcDenied(err) {
-		fmt.Fprintln(os.Stderr, "错误："+rpcDeniedMessage)
+	// 启停请求的时限有几分钟。先确认控制器会应答，失去响应的控制器不必等满时限才报告。
+	if _, err := rpcCall(dir, "ping", "", rpcProbeTimeout); err != nil {
+		fmt.Fprintln(os.Stderr, "错误："+unavailableMessage(dir, err))
 		return ExitError
 	}
+	response, err := rpcCall(dir, action, name, spec.timeout)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "错误：进程控制器未运行或 RPC 不可用:", err)
+		fmt.Fprintf(os.Stderr, "错误：%s请求未完成（控制器可能仍在处理，可用 status 查看）: %v\n", spec.label, err)
 		return ExitError
 	}
 	switch action {

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -21,10 +22,32 @@ import (
 
 // 端到端用例：构建真实的 procctl 可执行文件，像用户一样通过命令行使用它，只检查退出码、输出与落盘文件。
 
+// e2eExitSuffix 加在 GO_E2E_PIDFILE 之后得到的文件写着“PID 退出码”时，那个实例以该退出码自行结束。
+const e2eExitSuffix = ".exit"
+
 func TestE2EHelperProcess(t *testing.T) {
 	if os.Getenv("GO_E2E_HELPER") == "1" {
 		fmt.Println("managed process output")
-		time.Sleep(5 * time.Minute)
+		if path := os.Getenv("GO_E2E_PIDFILE"); path != "" { // 每个实例追加一行
+			if file, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644); err == nil {
+				_, _ = fmt.Fprintln(file, os.Getpid())
+				_ = file.Close()
+			}
+		}
+		if address := os.Getenv("GO_E2E_LISTEN"); address != "" {
+			delay, _ := time.ParseDuration(os.Getenv("GO_E2E_DELAY"))
+			time.Sleep(delay)
+			if _, err := net.Listen("tcp", address); err != nil {
+				os.Exit(3)
+			}
+		}
+		for deadline := time.Now().Add(5 * time.Minute); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+			var pid, code int
+			data, _ := os.ReadFile(os.Getenv("GO_E2E_PIDFILE") + e2eExitSuffix)
+			if _, err := fmt.Sscan(string(data), &pid, &code); err == nil && pid == os.Getpid() {
+				os.Exit(code)
+			}
+		}
 		os.Exit(0)
 	}
 }
@@ -86,17 +109,22 @@ func newE2EProduct(t *testing.T) *e2eProduct {
 	return p
 }
 
-// run 在产品目录中执行 procctl，返回退出码与合并后的输出。
-func (p *e2eProduct) run(stdin string, args ...string) (int, string) {
-	p.t.Helper()
+// command 构造在产品目录中执行 procctl 的命令。使用默认的 data/ 与 logs/ 目录，不受运行测试时的环境影响。
+func (p *e2eProduct) command(args ...string) *exec.Cmd {
 	cmd := exec.Command(p.exe, args...)
 	cmd.Dir = p.dir
 	for _, item := range os.Environ() {
-		// 使用默认的 data/ 与 logs/ 目录，不受运行测试时的环境影响。
 		if !strings.HasPrefix(item, "DATA_DIR=") && !strings.HasPrefix(item, "LOGGING_DIR=") && !strings.HasPrefix(item, "LOG_LEVEL=") {
 			cmd.Env = append(cmd.Env, item)
 		}
 	}
+	return cmd
+}
+
+// run 在产品目录中执行 procctl，返回退出码与合并后的输出。
+func (p *e2eProduct) run(stdin string, args ...string) (int, string) {
+	p.t.Helper()
+	cmd := p.command(args...)
 	cmd.Stdin = strings.NewReader(stdin)
 	output, err := cmd.CombinedOutput()
 	var exitErr *exec.ExitError
@@ -296,13 +324,7 @@ func TestE2EConfigFileNamedLikeAnOperation(t *testing.T) {
 func TestE2EStopInteractiveController(t *testing.T) {
 	p := newE2EProduct(t)
 	p.write("processes.yml", p.helperConfig("web"))
-	cmd := exec.Command(p.exe)
-	cmd.Dir = p.dir
-	for _, item := range os.Environ() {
-		if !strings.HasPrefix(item, "DATA_DIR=") && !strings.HasPrefix(item, "LOGGING_DIR=") {
-			cmd.Env = append(cmd.Env, item)
-		}
-	}
+	cmd := p.command()
 	input, err := cmd.StdinPipe() // 保持打开：交互 Shell 一直等待输入
 	if err != nil {
 		t.Fatal(err)

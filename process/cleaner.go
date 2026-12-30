@@ -37,6 +37,7 @@ const (
 // 调用方必须持有实例锁：此时没有控制器在运行，注册表中仍存活的进程都是无人看管的遗留进程。
 func (c *ProcessCleaner) CleanupSpecs(specs []config.ProcessSpec) {
 	slog.Info("开始检查并清理上次未正常关闭的进程")
+	c.terminateShutdownCommands()
 	// 所有进程配置共用同一份系统快照，进程列表与监听表各自最多枚举一次。
 	snapshot := newSystemSnapshot()
 	var wg sync.WaitGroup
@@ -56,6 +57,9 @@ func (c *ProcessCleaner) CleanupSpecs(specs []config.ProcessSpec) {
 	// 注册表中不属于任何启用配置的记录：进程已被禁用或已从配置中删除。
 	// 新控制器不会再接管它们，上次启动的实例若仍在运行必须在这里终止，否则会一直无人看管。
 	for _, rec := range c.registry.All() {
+		if rec.ShutdownCommand {
+			continue
+		}
 		spec, ok := configured[rec.Name]
 		if ok && spec.Enabled {
 			continue
@@ -72,6 +76,29 @@ func (c *ProcessCleaner) CleanupSpecs(specs []config.ProcessSpec) {
 	}
 	wg.Wait()
 	slog.Info("进程清理检查完成")
+}
+
+// terminateShutdownCommands 终止上次没有执行完的 shutdown.command：控制器在它结束之前被强制终止时，它会继续运行，
+// 随后可能把关闭请求发给新启动的实例。必须在其他清理之前完成，清理本身也可能再次执行 shutdown.command。
+func (c *ProcessCleaner) terminateShutdownCommands() {
+	for _, rec := range c.registry.All() {
+		if !rec.ShutdownCommand {
+			continue
+		}
+		command := treeMember{pid: rec.Pid, createTime: rec.CreateTime}
+		if command.alive() {
+			slog.Warn("上次执行的 shutdown.command 仍在运行，将其终止，避免影响随后启动的实例", "name", rec.Name, "pid", rec.Pid)
+			forceKillTree(rec.Pid)
+			for deadline := time.Now().Add(3 * time.Second); command.alive() && time.Now().Before(deadline); {
+				time.Sleep(20 * time.Millisecond)
+			}
+		}
+		if command.alive() {
+			slog.Error("上次执行的 shutdown.command 未能终止", "name", rec.Name, "pid", rec.Pid)
+			continue
+		}
+		c.registry.RemoveShutdownCommand(rec.Name, rec.Pid)
+	}
 }
 
 func (c *ProcessCleaner) cleanupSpec(spec config.ProcessSpec, snapshot *systemSnapshot) {
@@ -125,7 +152,7 @@ func (c *ProcessCleaner) terminateOrphans(spec config.ProcessSpec, orphans map[i
 	if spec.Shutdown.Command != "" {
 		gracefulDeadline := time.Now().Add(spec.Shutdown.Timeout)
 		ctx, cancel := context.WithTimeout(context.Background(), spec.Shutdown.Timeout)
-		requested := runShutdownCommand(ctx, spec)
+		requested := runShutdownCommand(ctx, spec, c.registry)
 		cancel()
 		if requested {
 			// 与运行期停止一致：命令返回后在 shutdown.timeout 的剩余时长内等待遗留进程自行退出，

@@ -271,6 +271,15 @@ func setPreshutdownTimeout(handle windows.Handle) error {
 	return windows.ChangeServiceConfig2(handle, windows.SERVICE_CONFIG_PRESHUTDOWN_INFO, (*byte)(unsafe.Pointer(&info)))
 }
 
+// connectFailedMessage 说明连接服务管理器失败的原因。登记和删除服务需要完全控制权限，只有提升后的管理员才有。
+func connectFailedMessage(err error) string {
+	message := fmt.Sprintf("错误：连接 Windows 服务管理器失败: %v", err)
+	if errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+		message += "\n登记和删除系统服务需要管理员权限，请在“以管理员身份运行”的终端中执行本命令"
+	}
+	return message
+}
+
 // RunInstallOperation 注册 Windows 开机自启服务。
 func RunInstallOperation(configFile, workdir string) int {
 	dir := workdir
@@ -316,7 +325,7 @@ func RunInstallOperation(configFile, workdir string) int {
 
 	m, err := mgr.Connect()
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "错误：连接 Windows 服务管理器失败:", err)
+		fmt.Fprintln(os.Stderr, connectFailedMessage(err))
 		return 1
 	}
 	defer m.Disconnect()
@@ -429,7 +438,7 @@ func RunUninstallOperation(workdir string) int {
 
 	m, err := mgr.Connect()
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "错误：连接 Windows 服务管理器失败:", err)
+		fmt.Fprintln(os.Stderr, connectFailedMessage(err))
 		return 1
 	}
 	defer m.Disconnect()

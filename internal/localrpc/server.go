@@ -3,13 +3,16 @@ package localrpc
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"maps"
 	"net"
 	"os"
 	"slices"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -162,6 +165,11 @@ func (s *Server) runCleanup() {
 			s.cleanup()
 		}
 	})
+}
+
+// NotListening 判断 Call 的错误是否只表示没有控制器在提供本机 RPC（端点不存在，或 Unix 套接字文件无人监听）。
+func NotListening(err error) bool {
+	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ECONNREFUSED)
 }
 
 func Call(ctx context.Context, dataDir string, request Request) (Response, error) {

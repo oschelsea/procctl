@@ -68,7 +68,10 @@ type ProcessRunner interface {
 	Terminate(ctx context.Context, spec config.ProcessSpec, handle *ProcessHandle) error
 }
 
-type OSProcessRunner struct{}
+type OSProcessRunner struct {
+	// registry 用来登记正在执行的 shutdown.command；nil 表示不登记。
+	registry *PidRegistry
+}
 
 func NewOSProcessRunner() *OSProcessRunner { return &OSProcessRunner{} }
 
@@ -81,6 +84,10 @@ func (r *OSProcessRunner) Start(spec config.ProcessSpec, generation uint64) (*Pr
 			if strings.ContainsAny(arg, "\r\n") {
 				return nil, fmt.Errorf("可见控制台模式禁止参数包含换行符")
 			}
+		}
+		// start 找不到命令时弹出对话框，一直等人点击；外层 cmd 不退出，看上去就像进程正在运行。
+		if _, err := findVisibleCommand(spec); err != nil {
+			return nil, err
 		}
 	}
 	args := buildSpecCommand(spec)
@@ -128,7 +135,7 @@ func (r *OSProcessRunner) Terminate(ctx context.Context, spec config.ProcessSpec
 	if spec.Shutdown.Command != "" {
 		gracefulDeadline := time.Now().Add(spec.Shutdown.Timeout)
 		shutdownCtx, cancel := context.WithTimeout(ctx, spec.Shutdown.Timeout)
-		requested := runShutdownCommand(shutdownCtx, spec)
+		requested := runShutdownCommand(shutdownCtx, spec, r.registry)
 		cancel()
 		if requested {
 			if waitHandleExit(ctx, handle, time.Until(gracefulDeadline)) {
@@ -170,8 +177,8 @@ func (r *OSProcessRunner) Terminate(ctx context.Context, spec config.ProcessSpec
 }
 
 // runShutdownCommand 执行 shutdown.command 并等待其结束，返回关闭请求是否可能已经送达。
-// 只有命令根本没能运行（不存在、无执行权限等）时才返回 false。
-func runShutdownCommand(ctx context.Context, spec config.ProcessSpec) bool {
+// 只有命令根本没能运行（不存在、无执行权限等）时才返回 false。执行期间登记在 registry 中（可以为 nil）。
+func runShutdownCommand(ctx context.Context, spec config.ProcessSpec, registry *PidRegistry) bool {
 	cmd := exec.CommandContext(ctx, spec.Shutdown.Command, spec.Shutdown.Args...)
 	cmd.Dir = spec.Exec.WorkingDir
 	cmd.Env = mergeEnvironment(spec.Exec.Environment)
@@ -186,7 +193,12 @@ func runShutdownCommand(ctx context.Context, spec config.ProcessSpec) bool {
 		forceKillTree(cmd.Process.Pid)
 		return nil
 	}
-	err := cmd.Run()
+	err := cmd.Start()
+	if err == nil {
+		registry.RecordShutdownCommand(spec.Name, cmd.Process.Pid)
+		err = cmd.Wait()
+		registry.RemoveShutdownCommand(spec.Name, cmd.Process.Pid)
+	}
 	if err == nil {
 		return true
 	}
@@ -292,21 +304,22 @@ func isBatchCommand(command string) bool {
 // 命令可以省略扩展名：npm、mvn 等按 PATHEXT 找到的是 .cmd。start 直接运行批处理时用的是 cmd /K，
 // 脚本结束后窗口也不关闭，控制器就永远得不到它退出的消息。
 func launchesBatch(spec config.ProcessSpec) bool {
-	command := strings.TrimSpace(spec.Exec.Command)
-	if isBatchCommand(command) {
+	if isBatchCommand(spec.Exec.Command) {
 		return true
 	}
-	// 与 start 的查找顺序一致：先工作目录，再 PATH。
-	candidates := []string{command}
+	resolved, err := findVisibleCommand(spec)
+	return err == nil && isBatchCommand(resolved)
+}
+
+// findVisibleCommand 返回可见控制台模式下 start 实际运行的文件，查找顺序与它一致：先工作目录，再 PATH。
+func findVisibleCommand(spec config.ProcessSpec) (string, error) {
+	command := strings.TrimSpace(spec.Exec.Command)
 	if !filepath.IsAbs(command) {
-		candidates = []string{filepath.Join(spec.Exec.WorkingDir, command), command}
-	}
-	for _, candidate := range candidates {
-		if resolved, err := exec.LookPath(candidate); err == nil {
-			return isBatchCommand(resolved)
+		if resolved, err := exec.LookPath(filepath.Join(spec.Exec.WorkingDir, command)); err == nil {
+			return resolved, nil
 		}
 	}
-	return false
+	return exec.LookPath(command)
 }
 
 func mergeEnvironment(overrides map[string]string) []string {

@@ -17,12 +17,8 @@ import (
 // （此时没有任何进程受影响），或配置已生效但有进程处理失败。
 func RunReloadOperation(configFile string, configExplicit bool, dir string) int {
 	status, err := queryControllerStatus(dir)
-	if rpcDenied(err) {
-		fmt.Fprintln(os.Stderr, "错误："+rpcDeniedMessage)
-		return ExitError
-	}
 	if status == nil {
-		fmt.Fprintln(os.Stderr, "错误：进程控制器未运行，无法重载配置（用 start 启动控制器）")
+		fmt.Fprintln(os.Stderr, "错误：无法重载配置："+unavailableMessage(dir, err))
 		return ExitError
 	}
 	// reload 重新读取的是控制器启动时使用的那个文件；换一个文件等于换一套进程清单，应当走 restart。

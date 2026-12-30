@@ -69,9 +69,18 @@ func wallClockCreateTime(pid int) int64 {
 	}
 	createTime, err := proc.CreateTime()
 	if err != nil || createTime <= 0 {
-		return 0
+		return createTimeWithoutAccess(pid)
 	}
 	return createTime
+}
+
+// CreateTimeMillis 返回以毫秒时间戳表示的进程创建时间；进程不存在或无法读取时返回 0。
+// 用于和文件中记录的时刻比较先后；确认进程身份要用注册表（见 PidRegistry）。
+func CreateTimeMillis(pid int) int64 {
+	if pid <= 0 {
+		return 0
+	}
+	return wallClockCreateTime(pid)
 }
 
 // currentCreateTime 返回 pid 当前的创建时间，表示方式与 recorded 一致，供两者比较：

@@ -172,7 +172,7 @@ func TestRunnerAppendsWhenArchivingFails(t *testing.T) {
 func TestRunShutdownCommandReportsDelivery(t *testing.T) {
 	spec, report := ioSpec(t, "dump")
 	spec.Shutdown.Command, spec.Shutdown.Args = spec.Exec.Command, append(spec.Exec.Args, "bye")
-	if !runShutdownCommand(testCtx(t, 15*time.Second), spec) {
+	if !runShutdownCommand(testCtx(t, 15*time.Second), spec, nil) {
 		t.Error("successful command reported as not delivered")
 	}
 	// shutdown.command 与受管进程使用相同的工作目录和环境变量。
@@ -180,17 +180,17 @@ func TestRunShutdownCommandReportsDelivery(t *testing.T) {
 		t.Errorf("shutdown command did not get its arguments: %s", got)
 	}
 	spec.Exec.Environment["GO_IO_EXIT"] = "4"
-	if !runShutdownCommand(testCtx(t, 15*time.Second), spec) {
+	if !runShutdownCommand(testCtx(t, 15*time.Second), spec, nil) {
 		t.Error("non-zero exit reported as not delivered")
 	}
 	spec.Shutdown.Command = filepath.Join(t.TempDir(), "missing")
-	if runShutdownCommand(testCtx(t, 15*time.Second), spec) {
+	if runShutdownCommand(testCtx(t, 15*time.Second), spec, nil) {
 		t.Error("missing command reported as delivered")
 	}
 	hanging, _ := ioSpec(t, "listen")
 	hanging.Shutdown.Command, hanging.Shutdown.Args = hanging.Exec.Command, hanging.Exec.Args
 	begin := time.Now()
-	if !runShutdownCommand(testCtx(t, 300*time.Millisecond), hanging) {
+	if !runShutdownCommand(testCtx(t, 300*time.Millisecond), hanging, nil) {
 		t.Error("timed out command reported as not delivered")
 	}
 	if elapsed := time.Since(begin); elapsed > 5*time.Second {

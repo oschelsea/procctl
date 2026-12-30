@@ -152,7 +152,7 @@ func TestProcessOperationStopAllReportsEachResult(t *testing.T) {
 	if !strings.Contains(stdout, "停止 api 成功") || !strings.Contains(stderr, "停止 db 失败: 停止超时") {
 		t.Fatalf("stop-all output: stdout=%q stderr=%q", stdout, stderr)
 	}
-	if requests := fake.received(); len(requests) != 1 || requests[0].Method != "stop-all" {
+	if requests := fake.received(); len(requests) != 2 || requests[0].Method != "ping" || requests[1].Method != "stop-all" {
 		t.Fatalf("stop-all sent %+v", requests)
 	}
 }

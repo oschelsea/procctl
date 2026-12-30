@@ -68,7 +68,7 @@ func TestRPCDeniedRecognizesPermissionErrors(t *testing.T) {
 		want bool
 	}{
 		"nil":             {nil, false},
-		"not running":     {fmt.Errorf("本机 RPC 管道不存在（控制器未运行）: %w", fs.ErrNotExist), false},
+		"not running":     {fmt.Errorf("本机 RPC 管道不存在: %w", fs.ErrNotExist), false},
 		"timeout":         {os.ErrDeadlineExceeded, false},
 		"permission":      {fs.ErrPermission, true},
 		"errno":           {syscall.EACCES, true},

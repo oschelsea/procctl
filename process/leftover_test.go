@@ -406,7 +406,7 @@ func TestTimedOutShutdownCommandIsTerminatedAsTree(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	finished := make(chan bool, 1)
-	go func() { finished <- runShutdownCommand(ctx, spec) }()
+	go func() { finished <- runShutdownCommand(ctx, spec, nil) }()
 	child := waitReportedPid(t, pidFile)
 	cancel()
 	select {

@@ -38,6 +38,9 @@ func configureVisibleConsoleCommandLine(cmd *exec.Cmd, spec config.ProcessSpec) 
 		for _, arg := range spec.Exec.Args {
 			parts = append(parts, quoteProgramArg(arg))
 		}
+		// cmd /c start /wait 无论程序怎样退出都返回 0，程序的退出码只留在 cmd 的 ERRORLEVEL 中；
+		// 不带参数的 exit 以它作为返回值。没有这一步，on-failure 永远看不到程序崩溃。
+		parts = append(parts, "&", "exit")
 	}
 	cmd.SysProcAttr.CmdLine = strings.Join(parts, " ")
 }

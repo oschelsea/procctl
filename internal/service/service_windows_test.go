@@ -96,3 +96,13 @@ func TestRegisteredOwnerDistinguishesMissingFromInaccessible(t *testing.T) {
 		t.Errorf("system service = %q, %v, %v", dir, exists, err)
 	}
 }
+
+// 登记和删除服务需要管理员权限：只显示系统的“拒绝访问”，看不出该怎么办。
+func TestConnectFailedMessage(t *testing.T) {
+	if got := connectFailedMessage(windows.ERROR_ACCESS_DENIED); !strings.Contains(got, "以管理员身份运行") {
+		t.Errorf("message = %q", got)
+	}
+	if got := connectFailedMessage(windows.ERROR_SERVICE_DISABLED); strings.Contains(got, "管理员") || !strings.Contains(got, windows.ERROR_SERVICE_DISABLED.Error()) {
+		t.Errorf("message = %q", got)
+	}
+}
